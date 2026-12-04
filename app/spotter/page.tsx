@@ -21,8 +21,8 @@ export default function Spotter() {
           <div className="row" style={{ flex: "none" }}>
             {turns.length > 0 && <button type="button" className="btn sm" onClick={newChat} disabled={busy}>New chat</button>}
             {me && (
-              <button type="button" className={`tag ${connected ? "good" : "warn"}`} aria-expanded={showKey} onClick={() => setShowKey(!showKey)} title="Show or change the API key">
-                {connected ? `Claude (Anthropic) · ${me.model}` : "No model connected"}
+              <button type="button" className={`tag ${connected ? "good" : "warn"}`} aria-expanded={showKey} onClick={() => setShowKey(!showKey)} title="Show or change the connection">
+                {connected ? `${me.key.name} · ${me.key.model}` : "No model connected"}
               </button>
             )}
           </div>

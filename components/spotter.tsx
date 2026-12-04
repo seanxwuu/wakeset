@@ -145,7 +145,7 @@ export function SpotterChat() {
 
   if (!me || !state) return <div className="chat-log"><div className="empty"><Thinking>Loading…</Thinking></div></div>;
   const name = me.assistant;
-  if (!me.spotter) return <div className="chat-log"><div className="empty"><p>{name} is not connected yet.</p><p><Link href="/spotter">Connect a Claude API key</Link> on the {name} page to switch him on.</p></div></div>;
+  if (!me.spotter) return <div className="chat-log"><div className="empty"><p>{name} is not connected yet.</p><p><Link href="/spotter">Connect a model</Link> on the {name} page to switch him on.</p></div></div>;
 
   const starters = state.routine
     ? ["Make today's session 10 minutes shorter", "My arms are very sore. Ease off the upper days", "Write next week: a bit heavier, a few different moves", "Swap anything that needs a bench"]
@@ -238,10 +238,12 @@ export function SpotterHistory() {
   );
 }
 
-/** Connecting the assistant: a person's own Claude API key, entered here and never shown again. */
+/** Connecting the assistant: a Claude API key, or the address and token of another provider. What is entered is never shown again. */
 export function SpotterConnection() {
   const { me, reload, toast } = useBoard();
+  const [provider, setProvider] = useState<"claude" | "other">("claude");
   const [key, setKey] = useState("");
+  const [other, setOther] = useState({ name: "", baseUrl: "", model: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [replacing, setReplacing] = useState(false);
@@ -264,17 +266,37 @@ export function SpotterConnection() {
       setBusy(false);
     }
   };
+  const connect = () => run(() => api("PUT", "key", provider === "other" ? { provider, ...other, key } : { provider, key }), `${name} is connected`);
+  const ready = provider === "claude" ? key.trim() : key.trim() && other.name.trim() && other.baseUrl.trim();
+  const field = (label: string, value: string, set: (v: string) => void, placeholder: string, max: number) => (
+    <label className="f">{label}<input value={value} maxLength={max} placeholder={placeholder} spellCheck={false} autoComplete="off" onChange={(e) => set(e.target.value)} /></label>
+  );
 
   const form = (
-    <form className="stack" onSubmit={(e) => { e.preventDefault(); run(() => api("PUT", "key", { key }), `${name} is connected`); }}>
-      <label className="f">Claude API key
-        <input type="password" autoComplete="off" spellCheck={false} placeholder="sk-ant-…" value={key} onChange={(e) => setKey(e.target.value)} />
+    <form className="stack" onSubmit={(e) => { e.preventDefault(); connect(); }}>
+      <div className="seg" role="group" aria-label="Provider">
+        <button type="button" className={provider === "claude" ? "on" : ""} aria-pressed={provider === "claude"} onClick={() => { setProvider("claude"); setError(""); }}>Claude</button>
+        <button type="button" className={provider === "other" ? "on" : ""} aria-pressed={provider === "other"} onClick={() => { setProvider("other"); setError(""); }}>Another provider</button>
+      </div>
+      {provider === "other" && (
+        <>
+          <div className="grid2">
+            {field("Name", other.name, (v) => setOther({ ...other, name: v }), "Odysseus AI", 40)}
+            {field("Model (leave empty to use the server's first)", other.model, (v) => setOther({ ...other, model: v }), "", 120)}
+          </div>
+          {field("Server address", other.baseUrl, (v) => setOther({ ...other, baseUrl: v }), "https://your-server.example/v1", 300)}
+        </>
+      )}
+      <label className="f">{provider === "claude" ? "Claude API key" : "Token"}
+        <input type="password" autoComplete="off" spellCheck={false} placeholder={provider === "claude" ? "sk-ant-…" : "Paste the token"} value={key} onChange={(e) => setKey(e.target.value)} />
       </label>
       <div className="row">
-        <button className="btn primary" disabled={busy || !key.trim()}>{busy ? "Checking…" : "Connect"}</button>
+        <button className="btn primary" disabled={busy || !ready}>{busy ? "Checking…" : "Connect"}</button>
         {replacing && <button type="button" className="btn" onClick={() => { setReplacing(false); setKey(""); setError(""); }}>Cancel</button>}
       </div>
-      <p className="quiet small">Get a key at console.anthropic.com (API keys). It is checked with Anthropic, stored encrypted, never shown again, and used only for your own messages to {name}. Those messages are billed to your Anthropic account.</p>
+      {provider === "claude"
+        ? <p className="quiet small">Get a key at console.anthropic.com (API keys). It is checked with Anthropic, stored encrypted, never shown again, and used only for your own messages to {name}. Those messages are billed to your Anthropic account.</p>
+        : <p className="quiet small">For a model you host yourself, or any provider with an OpenAI-style API. The address is where its API answers, usually ending in /v1, and it has to be reachable from the internet. The token is checked by asking the model for one word, then stored encrypted and never shown again. {name} needs a model that supports tool calls to change your routine; one that does not can only answer questions.</p>}
     </form>
   );
 
@@ -283,17 +305,18 @@ export function SpotterConnection() {
       <div className="spread">
         <div>
           <h3><span className={`dot ${source ? "on" : ""}`} />{source ? `${name} is connected` : `Connect ${name}`}</h3>
-          {source === "yours" && <p className="quiet">Using your Claude API key ending <span className="mono">{last4}</span>.</p>}
-          {source === "site" && <p className="quiet">This site provides {name}, with a daily message limit. Connect your own Claude API key to use your own allowance instead.</p>}
-          {!source && <p className="quiet">{name} runs on Claude. Add a Claude API key to switch him on.</p>}
+          {source === "yours" && me.key.provider === "claude" && <p className="quiet">Using your Claude API key ending <span className="mono">{last4}</span>.</p>}
+          {source === "yours" && me.key.provider === "other" && <p className="quiet">Using {me.key.name} at <span className="mono">{me.key.address}</span>, model <span className="mono">{me.key.model}</span>, token ending <span className="mono">{last4}</span>.</p>}
+          {source === "site" && <p className="quiet">This site provides {name}, with a daily message limit. Connect your own model to use your own allowance instead.</p>}
+          {!source && <p className="quiet">{name} needs a model to run on: Claude, or one you host yourself.</p>}
         </div>
         {source === "yours" && !replacing && (
           <div className="row">
-            <button className="btn sm" onClick={() => setReplacing(true)}>Replace key</button>
-            <button className="btn sm danger" disabled={busy} onClick={() => { if (confirm(`Disconnect your key? ${name} stops working until a key is connected again.`)) run(() => api("DELETE", "key"), "Key removed"); }}>Disconnect</button>
+            <button className="btn sm" onClick={() => setReplacing(true)}>Change</button>
+            <button className="btn sm danger" disabled={busy} onClick={() => { if (confirm(`Disconnect? ${name} stops working until a model is connected again.`)) run(() => api("DELETE", "key"), "Disconnected"); }}>Disconnect</button>
           </div>
         )}
-        {source === "site" && !replacing && <button className="btn sm" onClick={() => setReplacing(true)}>Use my own key</button>}
+        {source === "site" && !replacing && <button className="btn sm" onClick={() => setReplacing(true)}>Use my own</button>}
       </div>
       {(!source || replacing) && form}
       {error && <p className="problem" role="alert">{error}</p>}

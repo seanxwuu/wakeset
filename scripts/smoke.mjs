@@ -13,15 +13,30 @@ const BASE = `http://localhost:${PORT}`;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wakeset-smoke-"));
 // A stand-in for Anthropic, so key checking is tested without the real service: it accepts one key and rejects the rest.
 const GOOD_KEY = "sk-ant-smoke-test-key-0123456789abcdWXYZ";
+const OTHER_TOKEN = "odysseus-token-abcdef123456QRST";
+const bearer = (req) => String(req.headers.authorization ?? "").replace(/^Bearer /, "");
 const fake = http.createServer((req, res) => {
-  const ok = [req.headers["x-api-key"], String(req.headers.authorization ?? "").replace(/^Bearer /, "")].includes(GOOD_KEY);
-  res.writeHead(ok ? 200 : 401, { "content-type": "application/json" });
-  res.end(JSON.stringify(ok ? { id: "claude-opus-5-5", type: "model", display_name: "Claude", created_at: "2026-01-01T00:00:00Z" } : { type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } }));
+  let raw = "";
+  req.on("data", (chunk) => (raw += chunk));
+  req.on("end", () => {
+    const send = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+    // A self-hosted, OpenAI-style model at /other/v1: lists one model, and calls set_routine the first time it is given tools.
+    if (req.url.startsWith("/other/v1")) {
+      if (bearer(req) !== OTHER_TOKEN) return send(401, { error: "bad token" });
+      if (req.url.endsWith("/models")) return send(200, { data: [{ id: "odysseus-1" }] });
+      const body = JSON.parse(raw || "{}");
+      const used = body.messages?.some((m) => m.role === "tool");
+      if (body.tools && !used) return send(200, { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "set_routine", arguments: JSON.stringify({ routine: { name: "From Odysseus", days: [{ short: "Full", title: "Full body", time: "~20 min", focus: "", blocks: [{ title: "Main", how: "3 rounds.", superset: true, exercises: [{ name: "Push-ups", sets: "3 × 10" }] }] }] } }) } }] } }] });
+      return send(200, { choices: [{ message: { role: "assistant", content: used ? "Done. I wrote a one-day routine." : "ok" } }] });
+    }
+    const ok = [req.headers["x-api-key"], bearer(req)].includes(GOOD_KEY);
+    send(ok ? 200 : 401, ok ? { id: "claude-opus-5-5", type: "model", display_name: "Claude", created_at: "2026-01-01T00:00:00Z" } : { type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } });
+  });
 });
 await new Promise((resolve) => fake.listen(3298, resolve));
 
 // Started in its own process group, so stopping it at the end also stops the worker it starts.
-const server = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "-p", String(PORT)], { env: { ...process.env, WAKESET_DATA_DIR: dir, ANTHROPIC_API_KEY: "", ANTHROPIC_BASE_URL: "http://localhost:3298" }, stdio: "pipe", detached: true });
+const server = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "-p", String(PORT)], { env: { ...process.env, WAKESET_DATA_DIR: dir, ANTHROPIC_API_KEY: "", ANTHROPIC_BASE_URL: "http://localhost:3298", WAKESET_ALLOW_URL_PREFIX: "http://localhost:3298/other" }, stdio: "pipe", detached: true });
 let log = "";
 server.stdout.on("data", (d) => (log += d));
 server.stderr.on("data", (d) => (log += d));
@@ -117,6 +132,20 @@ try {
   check("the key is not stored in readable form", files.length > 0 && files.every((f) => !fs.readFileSync(path.join(dir, f)).includes(GOOD_KEY)));
   check("another visitor does not get that key", (await ben.call("GET", "me")).body.spotter === false);
   check("disconnecting removes it", (await phone.call("DELETE", "key")).body.source === null && (await phone.call("GET", "me")).body.spotter === false);
+
+  // Another provider: a self-hosted model reached by address and token.
+  const mine2 = { provider: "other", name: "Odysseus AI", baseUrl: "http://localhost:3298/other/v1", model: "" };
+  check("an address on the server's own network is refused", (await phone.call("PUT", "key", { ...mine2, baseUrl: "http://localhost:3299/api", key: OTHER_TOKEN })).status === 400);
+  check("a cloud metadata address is refused", (await phone.call("PUT", "key", { ...mine2, baseUrl: "http://169.254.169.254/v1", key: OTHER_TOKEN })).status === 400);
+  check("a wrong token for the other provider is refused", (await phone.call("PUT", "key", { ...mine2, key: "not-the-token" })).status === 400 && (await phone.call("GET", "me")).body.spotter === false);
+  const linked = await phone.call("PUT", "key", { ...mine2, key: OTHER_TOKEN });
+  check("the other provider connects and its model is found", linked.status === 200 && linked.body.provider === "other" && linked.body.model === "odysseus-1" && linked.body.name === "Odysseus AI");
+  check("its token does not come back either", !JSON.stringify([linked.body, (await phone.call("GET", "me")).body]).includes(OTHER_TOKEN));
+  await phone.call("PUT", "state", { ...(await phone.call("GET", "state")).body, routine: null });
+  const asked = await phone.call("POST", "chat", { history: [{ role: "user", content: "Write me a routine" }] });
+  check("the assistant runs on it and its tool call changes the routine", asked.status === 200 && asked.body.changed === true && /one-day routine/.test(asked.body.reply));
+  check("the routine it wrote is saved", (await phone.call("GET", "state")).body.routine?.name === "From Odysseus");
+  check("disconnecting the other provider removes it", (await phone.call("DELETE", "key")).body.source === null && (await phone.call("GET", "me")).body.spotter === false);
 
   check("erasing needs the password", (await phone.call("DELETE", "me", { password: "nope" })).status === 400);
   check("erasing with the password works", (await phone.call("DELETE", "me", { password: "correct horse" })).status === 200);

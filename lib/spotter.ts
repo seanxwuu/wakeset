@@ -2,40 +2,48 @@ import Anthropic from "@anthropic-ai/sdk";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
 import { LIBRARY } from "./library";
+import { assertPublicUrl, userFetch } from "./safe-fetch";
 import { decrypt, encrypt } from "./secrets";
 import { getState, save } from "./state";
 import * as store from "./store";
 import { ASSISTANT, DayInput, RoutineInput, withIds, type Routine, type State } from "./types";
 
 // Spotter: the assistant. He reads the person's routine and changes it
-// through three tools. The model proposes a routine; code checks its shape
+// through three tools, on Claude or on another provider the person connects. The model proposes a routine; code checks its shape
 // (zod, via the tool schemas) and is the only thing that writes it.
 export const MODEL = process.env.WAKESET_MODEL || "claude-opus-5-5";
 const PER_PERSON = Number(process.env.WAKESET_AI_DAILY || 40);
 const PER_SITE = Number(process.env.WAKESET_AI_DAILY_TOTAL || 2000);
 
-// Where the key comes from. A person can connect their own Claude key on the
-// Spotter page; it is encrypted at rest, never sent back to the browser, and
-// used only for that person's messages. Without one, the site's key
-// (ANTHROPIC_API_KEY) is used if the site has one.
-type SavedKey = { value: string; last4: string; savedAt: string };
+// Where the model comes from. A person connects their own provider on the
+// Spotter page: a Claude API key, or the address and token of any other
+// provider that speaks the OpenAI-style chat completions API (a self-hosted
+// model, for example). The key or token is encrypted at rest, never sent back
+// to the browser, and used only for that person's messages. Without one, the
+// site's Claude key (ANTHROPIC_API_KEY) is used if the site has one.
+type SavedKey = { value: string; last4: string; savedAt: string; provider?: "claude" | "other"; name?: string; baseUrl?: string; model?: string };
+type Own = { key: string; last4: string } & ({ provider: "claude" } | { provider: "other"; name: string; baseUrl: string; model: string });
 const KEY_DOC = "ai-key";
+const CLAUDE = "Claude (Anthropic)";
 
-function ownKey(owner: string): { key: string; last4: string } | null {
+function ownKey(owner: string): Own | null {
   const saved = store.read<SavedKey | null>(owner, KEY_DOC, null);
   const key = saved ? decrypt(saved.value) : undefined;
-  return saved && key ? { key, last4: saved.last4 } : null;
+  if (!saved || !key) return null;
+  if (saved.provider === "other" && saved.baseUrl && saved.model) return { key, last4: saved.last4, provider: "other", name: saved.name || "Your model", baseUrl: saved.baseUrl, model: saved.model };
+  return { key, last4: saved.last4, provider: "claude" };
 }
 
-/** What the browser may know about the connection: where the key comes from and its last four characters. Never the key. */
-export function connection(owner: string): { source: "yours" | "site" | null; last4?: string } {
+/** What the browser may know about the connection: whose it is, the provider and model, and the last four characters. Never the key. */
+export function connection(owner: string): { source: "yours" | "site" | null; last4?: string; provider: "claude" | "other"; name: string; model: string; address?: string } {
   const own = ownKey(owner);
-  if (own) return { source: "yours", last4: own.last4 };
-  return { source: process.env.ANTHROPIC_API_KEY ? "site" : null };
+  if (own?.provider === "other") return { source: "yours", last4: own.last4, provider: "other", name: own.name, model: own.model, address: new URL(own.baseUrl).host };
+  if (own) return { source: "yours", last4: own.last4, provider: "claude", name: CLAUDE, model: MODEL };
+  return { source: process.env.ANTHROPIC_API_KEY ? "site" : null, provider: "claude", name: CLAUDE, model: MODEL };
 }
 
-/** Checks a key with Anthropic and saves it for this person. */
-export async function connectKey(owner: string, input: unknown) {
+/** Checks a Claude key with Anthropic and saves it for this person. */
+async function connectClaude(owner: string, input: unknown) {
   const key = String(input ?? "").trim();
   if (!/^sk-ant-[\w-]{20,300}$/.test(key)) throw new Error("That does not look like a Claude API key. They start with sk-ant- and come from console.anthropic.com.");
   let checked = true;
@@ -47,14 +55,94 @@ export async function connectKey(owner: string, input: unknown) {
     // Anything else (Anthropic unreachable, rate limited) says nothing about the key: save it and say it was not checked.
     checked = false;
   }
-  store.write(owner, KEY_DOC, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString() } satisfies SavedKey);
+  store.write(owner, KEY_DOC, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString(), provider: "claude" } satisfies SavedKey);
   return { ...connection(owner), checked };
+}
+
+// ---- Other providers: anything with an OpenAI-style chat completions API ----
+
+class ProviderError extends Error {
+  constructor(public provider: string, public status: number, detail: string) {
+    super(detail);
+  }
+}
+
+/** One call to a provider's API. Throws ProviderError for anything but a JSON reply with a success status. */
+async function callProvider(p: { name: string; baseUrl: string; key: string }, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
+  const limit = AbortSignal.timeout(180_000);
+  let response: Response;
+  try {
+    response = await userFetch(`${p.baseUrl}${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { Authorization: `Bearer ${p.key}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: signal ? AbortSignal.any([signal, limit]) : limit,
+    });
+  } catch (error) {
+    if ((error as Error).name === "AbortError") throw error;
+    // The address guard's own messages are worth showing as they are.
+    if (error instanceof Error && !(error instanceof TypeError) && error.name !== "TimeoutError") throw new ProviderError(p.name, 0, error.message);
+    throw new ProviderError(p.name, 0, `Could not reach ${p.name} at that address. Check it is running and reachable from the internet.`);
+  }
+  const text = await response.text();
+  if (!response.ok) throw new ProviderError(p.name, response.status, text.replace(/\s+/g, " ").slice(0, 200));
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ProviderError(p.name, 502, `${p.name} replied with something that isn't JSON. Check the server address.`);
+  }
+}
+
+const Other = z.object({
+  name: z.string().trim().min(1, "Give the provider a name.").max(40),
+  baseUrl: z.string().trim().min(1, "Enter the server address.").max(300),
+  model: z.string().trim().max(120).regex(/^[\w.:/@+-]*$/, "That model name has characters a model name cannot have."),
+  key: z.string().trim().min(4, "Paste the token.").max(600).regex(/^\S+$/, "A token has no spaces in it."),
+});
+
+/** Checks another provider's address and token by asking its model for one word, then saves the connection. */
+async function connectOther(owner: string, input: unknown) {
+  const parsed = Other.safeParse(input);
+  if (!parsed.success) throw new Error(parsed.error.issues[0].message);
+  const { name, key } = parsed.data;
+  // People paste the address in different forms; keep the part before the API path.
+  const baseUrl = parsed.data.baseUrl.replace(/\/+$/, "").replace(/\/chat\/completions$/, "").replace(/\/models$/, "");
+  await assertPublicUrl(baseUrl);
+  const explain = (error: unknown, model?: string): never => {
+    if (!(error instanceof ProviderError)) throw error;
+    if (error.status === 401 || error.status === 403) throw new Error(`${name} rejected that token. Check it was copied whole.`);
+    if (error.status === 404) throw new Error(model ? `${name} has no model called "${model}", or no chat API at that address. Many servers need the address to end in /v1.` : `There is no chat API at that address. Many servers need the address to end in /v1.`);
+    if (error.status === 0 || error.status === 502) throw new Error(error.message);
+    throw new Error(`${name} answered with an error (${error.status}): ${error.message}`);
+  };
+
+  // With no model named, use the first one the server lists.
+  let model = parsed.data.model;
+  if (!model) {
+    const listed = await callProvider({ name, baseUrl, key }, "/models").catch((e) => explain(e));
+    model = String(listed?.data?.[0]?.id ?? listed?.models?.[0]?.id ?? listed?.models?.[0]?.name ?? "");
+    if (!model) throw new Error(`${name} did not list any models. Type the model's name in the Model box.`);
+  }
+  const answer = await callProvider({ name, baseUrl, key }, "/chat/completions", { model, messages: [{ role: "user", content: "Reply with the word ok." }] }).catch((e) => explain(e, model));
+  if (!answer?.choices?.[0]?.message) throw new Error(`${name} answered, but not in the form a chat model does. Check the server address.`);
+
+  store.write(owner, KEY_DOC, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString(), provider: "other", name, baseUrl, model } satisfies SavedKey);
+  return { ...connection(owner), checked: true };
+}
+
+/** Connects whatever the Spotter page sent: a Claude key, or another provider's address and token. */
+export function connectKey(owner: string, input: Record<string, unknown>) {
+  return input.provider === "other" ? connectOther(owner, input) : connectClaude(owner, input.key);
 }
 
 export function disconnectKey(owner: string) {
   store.remove(owner, KEY_DOC);
   return connection(owner);
 }
+
+/** One thing the assistant can do, in a form both Claude and OpenAI-style providers can be given. */
+type ToolDef = { name: string; description: string; schema: z.ZodType; run: (input: any) => string };
+const tool = <S extends z.ZodType>(def: { name: string; description: string; schema: S; run: (input: z.infer<S>) => string }): ToolDef => def;
 
 const Turn = z.object({ role: z.enum(["user", "assistant"]), content: z.string().trim().min(1).max(4000) });
 const History = z.array(Turn).min(1).max(40);
@@ -108,7 +196,7 @@ function spend(owner: string) {
 export async function chat(owner: string, rawHistory: unknown, signal?: AbortSignal): Promise<{ reply: string; changed: boolean }> {
   const own = ownKey(owner);
   const apiKey = own?.key ?? process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error(`${ASSISTANT} is not connected yet. Add a Claude API key on the ${ASSISTANT} page.`);
+  if (!apiKey) throw new Error(`${ASSISTANT} is not connected yet. Connect a model on the ${ASSISTANT} page.`);
   const history = History.parse(rawHistory);
   if (history.at(-1)!.role !== "user") throw new Error("Nothing to answer.");
   if (!own) spend(owner);
@@ -124,17 +212,17 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
   /** A day as tool input, so untouched days pass through an edit unchanged. */
   const asInput = (routine: Routine | null): RoutineInput => ({ name: routine?.name || "My routine", days: routine?.days ?? [] });
 
-  const tools = [
-    betaZodTool({
+  const defs: ToolDef[] = [
+    tool({
       name: "set_routine",
       description: "Replace the person's whole weekly routine. Use for a new routine or a rebuild of the week. Days appear on the board in the order given.",
-      inputSchema: z.object({ routine: RoutineInput }),
+      schema: z.object({ routine: RoutineInput }),
       run: ({ routine }) => apply(() => routine),
     }),
-    betaZodTool({
+    tool({
       name: "set_day",
       description: "Add one training day, or replace an existing one. Pass the day_id of the day to replace; leave day_id out to add a new day at the end. The day you send replaces the old one completely. A week holds at most 7 days.",
-      inputSchema: z.object({ day_id: z.string().optional(), day: DayInput }),
+      schema: z.object({ day_id: z.string().optional(), day: DayInput }),
       run: ({ day_id, day }) => {
         const routine = getState(owner).routine;
         if (day_id && !routine?.days.some((d) => d.id === day_id)) return `There is no day with day_id ${day_id}. The days are: ${routine?.days.map((d) => `${d.short} (${d.id})`).join(", ") || "none"}.`;
@@ -142,10 +230,10 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
         return apply((r) => ({ ...asInput(r), days: day_id ? r!.days.map((d) => (d.id === day_id ? day : d)) : [...(r?.days ?? []), day] }));
       },
     }),
-    betaZodTool({
+    tool({
       name: "remove_day",
       description: "Delete one training day from the routine.",
-      inputSchema: z.object({ day_id: z.string() }),
+      schema: z.object({ day_id: z.string() }),
       run: ({ day_id }) => {
         const routine = getState(owner).routine;
         if (!routine?.days.some((d) => d.id === day_id)) return `There is no day with day_id ${day_id}.`;
@@ -160,6 +248,8 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
   ];
 
   const state = getState(owner);
+  if (own?.provider === "other") return { reply: await otherAgent(own, `${RULES}\n\n${describe(state)}`, history, defs, signal), changed };
+
   const client = new Anthropic({ apiKey });
   const message = await client.beta.messages.toolRunner(
     {
@@ -174,7 +264,7 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
         { type: "text", text: RULES, cache_control: { type: "ephemeral" } },
         { type: "text", text: describe(state) },
       ],
-      tools,
+      tools: defs.map((d) => betaZodTool({ name: d.name, description: d.description, inputSchema: d.schema, run: d.run })),
       messages: history,
       max_iterations: 8,
     },
@@ -186,9 +276,55 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
   return { reply: reply || (changed ? "Done. Your routine is updated." : "I didn't get that. Try again?"), changed };
 }
 
+/** The same conversation and tools on an OpenAI-style provider: ask, run the tools it calls, repeat until it answers in words. */
+async function otherAgent(own: Extract<Own, { provider: "other" }>, system: string, history: { role: "user" | "assistant"; content: string }[], defs: ToolDef[], signal?: AbortSignal): Promise<string> {
+  const messages: any[] = [{ role: "system", content: system }, ...history];
+  const tools = defs.map((d) => ({ type: "function", function: { name: d.name, description: d.description, parameters: z.toJSONSchema(d.schema) } }));
+  for (let turn = 0; turn < 8; turn++) {
+    let response: any;
+    try {
+      response = await callProvider(own, "/chat/completions", { model: own.model, messages, tools }, signal);
+    } catch (error) {
+      // Some models reject tool definitions outright. Fall back to answering questions without changing anything.
+      if (turn === 0 && error instanceof ProviderError && [400, 404, 422, 501].includes(error.status)) {
+        const plain = await callProvider(own, "/chat/completions", { model: own.model, messages: [{ role: "system", content: `${system}\n\nIn this conversation you cannot use tools, so you cannot change the routine. Answer from what is above and tell the person to make changes in Build.` }, ...history] }, signal);
+        const text = String(plain?.choices?.[0]?.message?.content ?? "").trim();
+        return `${text || "(no reply)"}\n\n(${own.model} cannot change your routine here, because it does not support tool calls. It can only answer questions; make changes in Build, or connect a model that supports tools.)`;
+      }
+      throw error;
+    }
+    const message = response?.choices?.[0]?.message;
+    if (!message) throw new ProviderError(own.name, 502, `${own.name} returned no message.`);
+    messages.push(message);
+    const calls: any[] = message.tool_calls ?? [];
+    if (!calls.length) return String(message.content ?? "").trim() || "Done.";
+    for (const call of calls) {
+      const def = defs.find((d) => d.name === call?.function?.name);
+      let content: string;
+      if (!def) content = `There is no tool called ${call?.function?.name}.`;
+      else {
+        let args: unknown;
+        try { args = JSON.parse(call.function.arguments || "{}"); } catch { args = undefined; }
+        // The model proposes; the schema decides whether it is a routine.
+        const checked = def.schema.safeParse(args);
+        content = checked.success ? def.run(checked.data) : `That input was not valid, so nothing was changed: ${checked.error.issues.slice(0, 3).map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`;
+      }
+      messages.push({ role: "tool", tool_call_id: call.id, content });
+    }
+  }
+  return "I kept going back and forth without finishing. Check Build to see what changed, and ask again in smaller steps.";
+}
+
 /** A message a person can act on, whatever went wrong talking to the model. */
 export function spotterError(error: unknown): string {
   if (error instanceof z.ZodError) return "That message could not be read.";
+  if (error instanceof ProviderError) {
+    if (error.status === 401 || error.status === 403) return `${error.provider} rejected the token. Reconnect it on the ${ASSISTANT} page.`;
+    if (error.status === 429) return `${error.provider} is busy or over its limit. Try again in a minute.`;
+    if (error.status === 0 || error.status === 502) return error.message;
+    return `${error.provider} answered with an error (${error.status}): ${error.message}`;
+  }
+  if (error instanceof Error && error.name === "TimeoutError") return `${ASSISTANT}'s model took too long to answer. Try again.`;
   if (error instanceof Anthropic.AuthenticationError) return `${ASSISTANT}'s API key was rejected. Connect a working key on the ${ASSISTANT} page.`;
   if (error instanceof Anthropic.PermissionDeniedError) return `That API key is not allowed to use ${ASSISTANT}'s model. Check the key's workspace and billing at console.anthropic.com.`;
   if (error instanceof Anthropic.RateLimitError) return `${ASSISTANT} is busy right now. Try again in a minute.`;
