@@ -14,7 +14,7 @@ npm run build
 npm run smoke      # accounts, isolation, saving; needs a fresh build first
 ```
 
-With nothing configured it runs: each visitor gets a private routine tied to a cookie, and Spotter is off until a key is connected. A person connects their own Claude API key on the Spotter page; setting `ANTHROPIC_API_KEY` on the server instead switches him on for everyone. Settings are in `.env.example`.
+With nothing configured it runs: each visitor gets a private routine tied to a cookie, and Spotter is off until a key is connected. A person connects their own model on the Spotter page (a Claude API key, or the address and token of another provider such as a self-hosted model); setting `ANTHROPIC_API_KEY` on the server instead switches him on for everyone. Settings are in `.env.example`.
 
 ## Pages
 
@@ -36,13 +36,14 @@ A first visit offers starter routines: the home 5-day Upper / Lower / Core plan,
 - **`lib/state.ts`** saves a person's routine, ticks and weights. Each save carries the revision it started from; a save from an out-of-date copy is refused and the browser takes the newer one.
 - **`lib/spotter.ts`** runs Claude with three tools (`set_routine`, `set_day`, `remove_day`). The model proposes; the tool schemas check the shape and code does the writing. A person's own key (connected on the Spotter page) is checked with Anthropic, encrypted with AES-256-GCM under a key derived from the server secret (`lib/secrets.ts`), and never sent back to the browser, only its last four characters. Without one, the site's key is used if set, with messages capped per person and per site per day.
 - **`lib/vary.ts`** is "mix it up": the lists of moves that can stand in for each other, and the trade of one per working block.
+- **Other providers.** Besides Claude, Spotter runs on any provider with an OpenAI-style chat completions API: the person gives a name, the server address and a token (and optionally a model; otherwise the first one the server lists is used). The same three tools are offered as function calls and their input is checked against the same schemas. A model that rejects tool definitions can still answer questions but cannot change the routine. Addresses people type in go through `lib/safe-fetch.ts`: they must resolve to public addresses and redirects are refused, so nobody can point the site at its own network. It checks before connecting and does not pin the address, so a DNS answer that changes in between is not covered. Set `WAKESET_ALLOW_PRIVATE_URLS=1` only if the site's owner runs a model on the same machine or private network.
 - **`lib/library.ts`** and **`lib/templates.ts`** are the exercise library and starter routines. Add to them freely.
 - **`components/Rope.tsx`** is the thinking animation: a pair of battle ropes with waves running down them.
 - **`components/board.tsx`** holds the browser's copy and saves changes a moment after they are made.
 
 ## What has and has not been tested
 
-Typecheck, the production build and `npm run smoke` pass. The Week, Build and Account pages have been used in a browser at desktop and phone widths, in light and dark. Connecting a key is tested against a stand-in for Anthropic (accepts one key, rejects others), not the real service. Spotter himself has not been run against the real API: no key was available where this was built, so his prompt and tools are untested with a model.
+Typecheck, the production build and `npm run smoke` pass. The Week, Build and Account pages have been used in a browser at desktop and phone widths, in light and dark. Connecting a key is tested against stand-ins (one for Anthropic, one for a self-hosted OpenAI-style model that makes a tool call), not the real services. No real Odysseus AI server has been connected. Spotter himself has not been run against the real API: no key was available where this was built, so his prompt and tools are untested with a model.
 
 ## Not built yet
 
