@@ -9,6 +9,8 @@ export const maxDuration = 300;
 
 type Ctx = { params: Promise<{ path: string[] }> };
 const MAX_BODY = 400_000;
+// A message to the assistant may carry one photo.
+const MAX_CHAT_BODY = 4_500_000;
 
 // A browser sends Origin on state-changing requests. If it names another
 // site, the request did not come from this app.
@@ -52,9 +54,9 @@ class Refused extends Error {
 type Out = { body: unknown; cookie?: string | null };
 
 async function handle(request: Request, path: string[], me: auth.Identity, address: string): Promise<Out> {
-  const body = async () => {
+  const body = async (most = MAX_BODY) => {
     const text = await request.text();
-    if (text.length > MAX_BODY) throw new Refused("That is too large to save.", 413);
+    if (text.length > most) throw new Refused(most === MAX_BODY ? "That is too large to save." : "That photo is too large. Try a smaller one.", 413);
     try {
       return JSON.parse(text || "{}") as Record<string, unknown>;
     } catch {
@@ -90,7 +92,8 @@ async function handle(request: Request, path: string[], me: auth.Identity, addre
     case "POST chat": {
       if (overLimit(`chat:${address}`, 30, 60 * 60_000)) throw new Refused(`Too many messages to ${ASSISTANT} from this network. Try again in an hour.`, 429);
       try {
-        return { body: await chat(me.id, (await body()).history, request.signal) };
+        const sent = await body(MAX_CHAT_BODY);
+        return { body: await chat(me.id, sent.history, { today: sent.today, image: sent.image }, request.signal) };
       } catch (error) {
         if (error instanceof Refused) throw error;
         console.error("chat failed", error);

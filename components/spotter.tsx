@@ -4,11 +4,13 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createContext, Fragment, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, useBoard } from "./board";
+import { toPhoto, type Photo } from "./photo";
 import { Thinking } from "./Rope";
+import { localDate } from "@/lib/types";
 
 // Conversations with the assistant, shared by the side panel and the full
 // page so both show the same thing. They are kept in this browser only.
-type Turn = { role: "user" | "assistant"; content: string };
+type Turn = { role: "user" | "assistant"; content: string; /** A photo went with this message. The photo itself is not kept. */ photo?: boolean };
 export type Chat = { id: string; title: string; turns: Turn[]; updatedAt: string };
 type Spotter = {
   /** The open conversation's messages. Empty for a new chat. */
@@ -20,7 +22,7 @@ type Spotter = {
   open: boolean;
   setOpen: (open: boolean) => void;
   /** Sends a message and applies whatever he changes. Resolves when he has answered. */
-  send: (text: string) => Promise<void>;
+  send: (text: string, photo?: Photo) => Promise<void>;
   stop: () => void;
   newChat: () => void;
   openChat: (id: string) => void;
@@ -82,18 +84,18 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
   };
   const current = () => latest.current.chats.find((c) => c.id === latest.current.chatId)?.turns ?? [];
 
-  const send = useCallback(async (text: string) => {
-    const content = text.trim();
+  const send = useCallback(async (text: string, photo?: Photo) => {
+    const content = text.trim() || (photo ? "Here is a photo of what I ate. Log it." : "");
     if (!content || running.current) return;
     const control = (running.current = new AbortController());
-    const history = [...current(), { role: "user" as const, content }];
+    const history: Turn[] = [...current(), { role: "user", content, ...(photo ? { photo: true } : {}) }];
     write(history);
     setError("");
     setBusy(true);
     try {
       // Save anything still pending first, so he reads the routine as it is on screen.
       await flush();
-      const { reply, changed } = await api<{ reply: string; changed: boolean }>("POST", "chat", { history: history.slice(-30) }, control.signal);
+      const { reply, changed } = await api<{ reply: string; changed: boolean }>("POST", "chat", { history: history.slice(-30).map(({ role, content }) => ({ role, content })), today: localDate(), ...(photo ? { image: { type: photo.type, data: photo.data } } : {}) }, control.signal);
       write([...history, { role: "assistant", content: reply }]);
       if (changed) {
         await reload();
@@ -120,7 +122,7 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
 }
 
 /** A reply set out as written: paragraphs, lists, and bold. Nothing in it is treated as markup. */
-function Formatted({ text }: { text: string }) {
+export function Formatted({ text }: { text: string }) {
   const inline = (line: string) => line.split(/(\*\*[^*]+\*\*)/g).map((part, i) => (/^\*\*[^*]+\*\*$/.test(part) ? <strong key={i}>{part.slice(2, -2)}</strong> : <Fragment key={i}>{part}</Fragment>));
   const blocks = text.trim().split(/\n{2,}/);
   return (
@@ -140,6 +142,9 @@ export function SpotterChat() {
   const { me, state } = useBoard();
   const { turns, busy, error, send, stop } = useSpotter();
   const [draft, setDraft] = useState("");
+  const [photo, setPhoto] = useState<Photo | null>(null);
+  const [attachError, setAttachError] = useState("");
+  const picker = useRef<HTMLInputElement>(null);
   const log = useRef<HTMLDivElement>(null);
   useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight }); }, [turns, busy, error]);
 
@@ -148,9 +153,13 @@ export function SpotterChat() {
   if (!me.spotter) return <div className="chat-log"><div className="empty"><p>{name} is not connected yet.</p><p><Link href="/spotter">Connect a model</Link> on the {name} page to switch him on.</p></div></div>;
 
   const starters = state.routine
-    ? ["Make today's session 10 minutes shorter", "My arms are very sore. Ease off the upper days", "Write next week: a bit heavier, a few different moves", "Swap anything that needs a bench"]
+    ? ["Make today's session 10 minutes shorter", "My arms are very sore. Ease off the upper days", "Write next week: a bit heavier, a few different moves", "I had 2 eggs, toast with butter and a latte. Log it", "What should I eat today to stay on plan?"]
     : ["4 days a week, dumbbells only, 30 minutes, lose fat and keep muscle", "3 days at the gym, build strength, about an hour", "No equipment, 20 minutes, 5 days a week"];
-  const submit = () => { if (busy) return; send(draft); setDraft(""); };
+  const submit = () => { if (busy) return; send(draft, photo ?? undefined); setDraft(""); setPhoto(null); };
+  const attach = async (file?: File) => {
+    if (!file) return;
+    try { setPhoto(await toPhoto(file)); setAttachError(""); } catch (e) { setAttachError((e as Error).message); }
+  };
 
   return (
     <>
@@ -161,16 +170,29 @@ export function SpotterChat() {
             <div className="chips">{starters.map((s) => <button key={s} className="chip" onClick={() => send(s)}>{s}</button>)}</div>
           </div>
         )}
-        {turns.map((t, i) => <div key={i} className={`bubble ${t.role}`}>{t.role === "assistant" ? <Formatted text={t.content} /> : t.content}</div>)}
+        {turns.map((t, i) => <div key={i} className={`bubble ${t.role}`}>{t.role === "assistant" ? <Formatted text={t.content} /> : t.content}{t.photo && <span className="photo-note">Photo attached (not kept)</span>}</div>)}
         {busy && <div className="bubble assistant thinking"><Thinking>{name} is working on it…</Thinking></div>}
         {error && <p className="problem" role="alert">{error}</p>}
       </div>
+      {attachError && <p className="problem" role="alert">{attachError}</p>}
       <form className="chat-box" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+        {photo && (
+          <div className="file-chip">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={photo.preview} alt="" />
+            Photo of food
+            <button type="button" aria-label="Remove photo" onClick={() => setPhoto(null)}>×</button>
+          </div>
+        )}
         <div className="chat-row">
-          <textarea rows={1} value={draft} maxLength={4000} placeholder={state.routine ? "Make today shorter, swap a move, write next week…" : "How many days, what equipment, how long?"} aria-label={`Message ${name}`}
+          <button type="button" className="attach" aria-label="Add a photo of food" title="Add a photo of food to log it" onClick={() => picker.current?.click()}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden><path d="M12 5v14M5 12h14" /></svg>
+          </button>
+          <input ref={picker} type="file" accept="image/*" hidden onChange={(e) => { attach(e.target.files?.[0]); e.target.value = ""; }} />
+          <textarea rows={1} value={draft} maxLength={4000} placeholder={state.routine ? "Change the week, or say what you ate…" : "How many days, what equipment, how long?"} aria-label={`Message ${name}`}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); } }} />
-          {busy ? <button type="button" className="btn" onClick={stop}>Stop</button> : <button className="btn primary" disabled={!draft.trim()}>Send</button>}
+          {busy ? <button type="button" className="btn" onClick={stop}>Stop</button> : <button className="btn primary" disabled={!draft.trim() && !photo}>Send</button>}
         </div>
       </form>
     </>
