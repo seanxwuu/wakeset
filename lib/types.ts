@@ -34,6 +34,36 @@ export const Block = BlockInput.extend({ id: idField, exercises: z.array(Exercis
 export const Day = DayInput.extend({ id: idField, blocks: z.array(Block).max(12) });
 export const Routine = z.object({ name: text(60), days: z.array(Day).max(7) });
 
+const dateField = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+
+/** What the calorie numbers are worked out from. Imperial, like the rest of the board. */
+export const Profile = z.object({
+  sex: z.enum(["male", "female"]).nullable(),
+  /** Adults only: calorie targets for a growing body are a doctor's job, not this site's. */
+  age: z.number().int().min(18).max(100).nullable(),
+  heightIn: z.number().min(48).max(96).nullable(),
+  weightLb: z.number().min(70).max(700).nullable(),
+  /** How active a normal day is, not counting workouts. */
+  activity: z.enum(["desk", "feet", "physical"]),
+  targetLb: z.number().min(70).max(700).nullable(),
+  /** Who set the target: worked out from the profile, set by the assistant, or typed by the person. */
+  targetBy: z.enum(["suggested", "spotter", "you"]).nullable(),
+});
+
+/** One thing eaten. */
+export const Food = z.object({
+  id: idField,
+  date: dateField,
+  name: text(120).min(1),
+  calories: z.number().min(0).max(10000),
+  protein: z.number().min(0).max(1000).optional(),
+  carbs: z.number().min(0).max(2000).optional(),
+  fat: z.number().min(0).max(1000).optional(),
+  portion: text(80).optional(),
+  /** Entered by hand, or estimated by the assistant from words or a photo. */
+  by: z.enum(["you", "spotter"]),
+});
+
 export const State = z.object({
   routine: Routine.nullable(),
   week: z.number().int().min(1).max(9999),
@@ -45,6 +75,13 @@ export const State = z.object({
   weights: z.record(z.string().max(40), z.string().max(12)),
   /** Goes up by one on every save, so two devices cannot silently overwrite each other. */
   rev: z.number().int().min(0),
+  profile: Profile,
+  /** Everything logged as eaten, newest dates kept. */
+  food: z.array(Food).max(2000),
+  /** Exercise id -> the date it was ticked, so its calories can be taken back off that date. */
+  checkedOn: z.record(z.string().max(40), dateField),
+  /** Date -> calories burned in workouts that day. Kept when a new week starts. */
+  burned: z.record(dateField, z.number().min(0).max(20000)),
 });
 
 export type Exercise = z.infer<typeof Exercise>;
@@ -54,8 +91,14 @@ export type Routine = z.infer<typeof Routine>;
 export type RoutineInput = z.infer<typeof RoutineInput>;
 export type DayInput = z.infer<typeof DayInput>;
 export type State = z.infer<typeof State>;
+export type Profile = z.infer<typeof Profile>;
+export type Food = z.infer<typeof Food>;
 
-export const EMPTY: State = { routine: null, week: 1, day: "", checks: {}, weights: {}, rev: 0 };
+export const NO_PROFILE: Profile = { sex: null, age: null, heightIn: null, weightLb: null, activity: "desk", targetLb: null, targetBy: null };
+export const EMPTY: State = { routine: null, week: 1, day: "", checks: {}, weights: {}, rev: 0, profile: NO_PROFILE, food: [], checkedOn: {}, burned: {} };
+
+/** Today's date where the person is, as YYYY-MM-DD. */
+export const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
 /** The assistant's name, in one place. */
 export const ASSISTANT = "Spotter";

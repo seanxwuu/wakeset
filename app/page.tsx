@@ -6,17 +6,32 @@ import { useBoard } from "@/components/board";
 import { useSpotter } from "@/components/spotter";
 import { Start } from "@/components/Start";
 import { mixItUp } from "@/lib/vary";
-import { demoUrl, exercisesOf, progress, type Exercise } from "@/lib/types";
+import { burnByExercise, total } from "@/lib/nutrition";
+import { demoUrl, exercisesOf, localDate, progress, type Exercise, type State } from "@/lib/types";
 
-function Row({ e }: { e: Exercise }) {
+/** Ticks or unticks an exercise, adding its calories to the day it was done or taking them back off that day. */
+function setDone(s: State, id: string, done: boolean, kcal: number) {
+  if (done) {
+    const today = localDate();
+    s.checks[id] = true;
+    s.checkedOn[id] = today;
+    if (kcal) s.burned[today] = (s.burned[today] ?? 0) + kcal;
+  } else {
+    const on = s.checkedOn[id];
+    if (on && s.burned[on] != null) { s.burned[on] = Math.max(0, s.burned[on] - kcal); if (!s.burned[on]) delete s.burned[on]; }
+    delete s.checks[id];
+    delete s.checkedOn[id];
+  }
+}
+
+function Row({ e, kcal }: { e: Exercise; kcal: number }) {
   const { state, update, toast } = useBoard();
   const [open, setOpen] = useState(false);
   const done = Boolean(state!.checks[e.id]);
 
   const toggle = () => {
     update((s) => {
-      if (s.checks[e.id]) delete s.checks[e.id];
-      else s.checks[e.id] = true;
+      setDone(s, e.id, !s.checks[e.id], kcal);
       const day = s.routine!.days.find((d) => d.id === s.day);
       if (day && s.checks[e.id]) {
         const p = progress(day, s.checks);
@@ -36,6 +51,7 @@ function Row({ e }: { e: Exercise }) {
           <span className="sets">{e.sets}</span>
           {e.load && <span>{e.load}</span>}
           {e.tag && <span className="tag">{e.tag}</span>}
+          {kcal > 0 && <span className={"kcal" + (done ? " on" : "")}>{done ? `${kcal} kcal burned` : `~${kcal} kcal`}</span>}
           <button className="howbtn" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "Hide" : "How to"}</button>
         </div>
       </div>
@@ -76,6 +92,7 @@ function NextWeek({ onClose }: { onClose: () => void }) {
     update((s) => {
       if (plan === "mix") s.routine = mix.routine;
       s.checks = {};
+      s.checkedOn = {};
       s.week += 1;
       s.day = s.routine!.days[0]?.id ?? "";
     });
@@ -128,6 +145,10 @@ export default function Week() {
   const finished = (d: typeof day) => { const p = progress(d, state.checks); return p.total > 0 && p.done === p.total; };
   const sessions = routine.days.filter(finished).length;
   const p = day ? progress(day, state.checks) : { done: 0, total: 0 };
+  // Calories each exercise burns, for every day. Empty until a weight is given on the Calorie page.
+  const burns = Object.fromEntries(routine.days.map((d) => [d.id, burnByExercise(d, state.profile.weightLb)]));
+  const burn = day ? burns[day.id] : {};
+  const burnedIn = (d: typeof day) => exercisesOf(d).reduce((n, e) => n + (state.checks[e.id] ? burns[d.id][e.id] ?? 0 : 0), 0);
 
   return (
     <>
@@ -143,6 +164,7 @@ export default function Week() {
             <button key={d.id} role="tab" aria-selected={d.id === day?.id} className={finished(d) ? "done" : ""} onClick={() => update((s) => { s.day = d.id; })}>
               <span className="d">Day {i + 1}</span>
               <span className="n">{d.short}</span>
+              {total(burns[d.id]) > 0 && <span className={"k" + (burnedIn(d) ? " on" : "")}>{burnedIn(d) ? `${burnedIn(d)} of ${total(burns[d.id])} kcal` : `~${total(burns[d.id])} kcal`}</span>}
               <span className="bar"><i style={{ width: `${dp.total ? (dp.done / dp.total) * 100 : 0}%` }} /></span>
             </button>
           );
@@ -151,21 +173,22 @@ export default function Week() {
 
       {day && (
         <div>
-          <div className="dayhead"><h2>{day.title || day.short}</h2><span className="meta">{[day.time, `${p.done} of ${p.total} done`].filter(Boolean).join(", ")}</span></div>
+          <div className="dayhead"><h2>{day.title || day.short}</h2><span className="meta">{[day.time, `${p.done} of ${p.total} done`, total(burn) ? `${burnedIn(day)} of ~${total(burn)} kcal burned` : ""].filter(Boolean).join(", ")}</span></div>
           {day.focus && <p className="focus">{day.focus}</p>}
           {day.blocks.map((b) => (
             <section className="block" key={b.id}>
               <h3>{b.title}</h3>
               {b.how && <p className="how">{b.how}</p>}
-              <div className={"group" + (b.superset ? " superset" : "")}>{b.exercises.map((e) => <Row key={e.id} e={e} />)}</div>
+              <div className={"group" + (b.superset ? " superset" : "")}>{b.exercises.map((e) => <Row key={e.id} e={e} kcal={burn[e.id] ?? 0} />)}</div>
             </section>
           ))}
           {p.total === 0 && <p className="quiet">Nothing on this day yet. <Link href="/build">Add exercises in Build.</Link></p>}
+          {p.total > 0 && !state.profile.weightLb && <p className="quiet small">Add your weight on the <Link href="/calorie">Calorie</Link> page to see what each session burns.</p>}
         </div>
       )}
 
       <div className="actions">
-        <button className="btn" onClick={() => { update((s) => { for (const e of exercisesOf(day)) delete s.checks[e.id]; }); toast("Day cleared"); }}>Clear this day</button>
+        <button className="btn" onClick={() => { update((s) => { for (const e of exercisesOf(day)) if (s.checks[e.id]) setDone(s, e.id, false, burn[e.id] ?? 0); }); toast("Day cleared"); }}>Clear this day</button>
         <button className="btn primary" onClick={() => setNext(true)}>Start next week</button>
         <Link className="btn" href="/build">Edit routine</Link>
       </div>

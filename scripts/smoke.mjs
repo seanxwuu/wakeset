@@ -26,7 +26,15 @@ const fake = http.createServer((req, res) => {
       if (req.url.endsWith("/models")) return send(200, { data: [{ id: "odysseus-1" }] });
       const body = JSON.parse(raw || "{}");
       const used = body.messages?.some((m) => m.role === "tool");
-      if (body.tools && !used) return send(200, { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "set_routine", arguments: JSON.stringify({ routine: { name: "From Odysseus", days: [{ short: "Full", title: "Full body", time: "~20 min", focus: "", blocks: [{ title: "Main", how: "3 rounds.", superset: true, exercises: [{ name: "Push-ups", sets: "3 × 10" }] }] }] } }) } }] } }] });
+      // What the person said last, and whether a photo came with it.
+      const last = body.messages?.filter((m) => m.role === "user").at(-1)?.content;
+      const words = Array.isArray(last) ? last.find((part) => part.type === "text")?.text ?? "" : String(last ?? "");
+      const photo = Array.isArray(last) && last.some((part) => part.type === "image_url" && String(part.image_url?.url).startsWith("data:image/jpeg;base64,"));
+      const call = (name, args) => send(200, { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] });
+      if (body.tools && !used && /ate/.test(words)) return call("log_food", { items: [{ name: photo ? "Burrito from the photo" : "Two eggs and toast", calories: photo ? 700 : 320, protein_g: 20, portion: "1 plate" }] });
+      if (body.tools && !used && /I am 30/.test(words)) return call("update_profile", { sex: "male", age: 30, height_in: 70, weight_lb: 180 });
+      if (body.tools && !used && /target/.test(words)) return call("set_target_weight", { pounds: 90 });
+      if (body.tools && !used) return call("set_routine", { routine: { name: "From Odysseus", days: [{ short: "Full", title: "Full body", time: "~20 min", focus: "", blocks: [{ title: "Main", how: "3 rounds.", superset: true, exercises: [{ name: "Push-ups", sets: "3 × 10" }] }] }] } });
       return send(200, { choices: [{ message: { role: "assistant", content: used ? "Done. I wrote a one-day routine." : "ok" } }] });
     }
     const ok = [req.headers["x-api-key"], bearer(req)].includes(GOOD_KEY);
@@ -145,6 +153,27 @@ try {
   const asked = await phone.call("POST", "chat", { history: [{ role: "user", content: "Write me a routine" }] });
   check("the assistant runs on it and its tool call changes the routine", asked.status === 200 && asked.body.changed === true && /one-day routine/.test(asked.body.reply));
   check("the routine it wrote is saved", (await phone.call("GET", "state")).body.routine?.name === "From Odysseus");
+
+  // Calories: the profile, the food log, and the assistant logging food from words and from a photo.
+  const today = new Date().toISOString().slice(0, 10);
+  const fresh = async () => (await phone.call("GET", "state")).body;
+  check("a new account has an empty profile and food log", (await fresh()).profile.age === null && (await fresh()).food.length === 0);
+  check("an under-18 age is refused", (await phone.call("PUT", "state", { ...(await fresh()), profile: { ...(await fresh()).profile, age: 15, heightIn: 66, weightLb: 130 } })).status === 400);
+  await phone.call("POST", "chat", { history: [{ role: "user", content: "I am 30, male, 5 ft 10, 180 lb" }], today });
+  const withProfile = await fresh();
+  check("the assistant saves a profile and a target follows from it", withProfile.profile.age === 30 && withProfile.profile.weightLb === 180 && withProfile.profile.targetBy === "suggested" && withProfile.profile.targetLb < 180);
+  const tooLow = await phone.call("POST", "chat", { history: [{ role: "user", content: "set my target" }], today });
+  check("a target below the healthy range is refused", tooLow.status === 200 && (await fresh()).profile.targetLb === withProfile.profile.targetLb);
+  const typed = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today: two eggs and toast" }], today });
+  check("food typed to the assistant is logged for today", typed.body.changed === true && (await fresh()).food.some((f) => f.name === "Two eggs and toast" && f.date === today && f.calories === 320 && f.by === "spotter"));
+  const snapped = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, image: { type: "image/jpeg", data: "/9j/".padEnd(400, "A") } });
+  check("a photo reaches the model and its food is logged", snapped.body.changed === true && (await fresh()).food.some((f) => f.name === "Burrito from the photo"));
+  check("something that is not a picture is refused", (await phone.call("POST", "chat", { history: [{ role: "user", content: "hi" }], today, image: { type: "text/html", data: "<script>".padEnd(400, "x") } })).status !== 200);
+  const before = await fresh();
+  const { profile, food, checkedOn, burned, ...older } = before;
+  const fromOldTab = await phone.call("PUT", "state", older);
+  check("a save from an older page keeps the food log and profile", fromOldTab.status === 200 && fromOldTab.body.food.length === before.food.length && fromOldTab.body.profile.age === 30);
+  check("another visitor has none of it", (await ben.call("GET", "state")).body.food.length === 0);
   check("disconnecting the other provider removes it", (await phone.call("DELETE", "key")).body.source === null && (await phone.call("GET", "me")).body.spotter === false);
 
   check("erasing needs the password", (await phone.call("DELETE", "me", { password: "nope" })).status === 400);

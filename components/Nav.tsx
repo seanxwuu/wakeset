@@ -10,6 +10,7 @@ const ICONS: Record<string, string> = {
   build: "M4 20l4-1 11-11-3-3L5 16zM14 6l3 3",
   spotter: "M4 5h16v11H9l-5 4z",
   account: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4 20a8 8 0 0 1 16 0",
+  calorie: "M12 3c1 3 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-6 1-9z",
 };
 
 /** The WakeSet artwork. Yellow on a clear background, so it sits on light and dark alike. */
@@ -35,6 +36,7 @@ export function Nav() {
   const nav = [
     { href: "/", id: "week", label: "Week" },
     { href: "/build", id: "build", label: "Build" },
+    { href: "/calorie", id: "calorie", label: "Calorie" },
     { href: "/spotter", id: "spotter", label: assistant },
     { href: "/account", id: "account", label: "Account" },
   ];

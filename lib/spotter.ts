@@ -6,10 +6,11 @@ import { assertPublicUrl, userFetch } from "./safe-fetch";
 import { decrypt, encrypt } from "./secrets";
 import { getState, save } from "./state";
 import * as store from "./store";
-import { ASSISTANT, DayInput, RoutineInput, withIds, type Routine, type State } from "./types";
+import { calories, complete, eatenOn, grams, lightestLb, plan, shiftDate, suggestedTarget } from "./nutrition";
+import { ASSISTANT, DayInput, Profile, RoutineInput, uid, withIds, type Routine, type State } from "./types";
 
-// Spotter: the assistant. He reads the person's routine and changes it
-// through three tools, on Claude or on another provider the person connects. The model proposes a routine; code checks its shape
+// Spotter: the assistant. He reads the person's routine and food log and
+// changes them through tools, on Claude or on another provider the person connects. The model proposes a routine; code checks its shape
 // (zod, via the tool schemas) and is the only thing that writes it.
 export const MODEL = process.env.WAKESET_MODEL || "claude-opus-5-5";
 const PER_PERSON = Number(process.env.WAKESET_AI_DAILY || 40);
@@ -151,7 +152,7 @@ const RULES = `You are ${ASSISTANT}, the assistant inside WakeSet, a site where 
 
 What the person sees: a board with one tab per training day. Each day has blocks (warm-up, supersets, circuits, cool-down); each block lists exercises with sets, a suggested load, a one-line form cue under "How to", and a "Watch demo" link that searches YouTube for the exercise name. They tick exercises off as they train and log the weight they used.
 
-You change the routine with tools. set_routine replaces the whole week; set_day adds or replaces a single day; remove_day deletes one. When the person asks for a change, make it with a tool rather than describing it, then say in a sentence or two what you changed. Prefer set_day for a change to one day so the rest of the week, and its ticks and logged weights, are untouched. When you replace a day, send the complete day: anything you leave out is removed.
+You change things with tools. For the routine: set_routine replaces the whole week; set_day adds or replaces a single day; remove_day deletes one. When the person asks for a change, make it with a tool rather than describing it, then say in a sentence or two what you changed. Prefer set_day for a change to one day so the rest of the week, and its ticks and logged weights, are untouched. When you replace a day, send the complete day: anything you leave out is removed.
 
 Writing a routine:
 - Ask first only when you cannot make a sensible routine without the answer (for a brand-new routine: days per week, equipment, session length and goal, if they have not said). Otherwise choose reasonable defaults and say what you assumed.
@@ -165,13 +166,41 @@ Writing a routine:
 - When they say something was too much or left them very sore, cut volume first (fewer blocks or rounds), and add it back gradually.
 - When asked to write the next week: keep the same days and overall structure, nudge loads up a little where last_logged_lb shows they handled the weight (2.5 to 5 lb, written as a new load range), and trade one or two moves per day for similar ones so the week is not a copy. Do not add volume and weight in the same week.
 
+Food and calories. WakeSet also has a Calorie page: the person's age, height and weight, a target weight, a daily calorie plan worked out from those, and a log of what they eat. The plan and the log are given to you below.
+- When the person tells you what they ate, pastes a list of food, or sends a photo of food, log it with log_food: one item per distinct food, with your best estimate of calories and, where you can, protein, carbs and fat in grams. Estimate from typical portions; when a portion is unclear from the words or the photo, assume an ordinary serving and say what you assumed. Do not ask before logging unless you truly cannot tell what the food is. Then reply with what you logged and the total, in a line or two.
+- A photo is hard to judge exactly. Say "about", and name the one thing that would change the number most (oil, sauce, portion size).
+- Use the date they mean: "today" is the date given below; "yesterday" and named days are worked out from it.
+- When they tell you their age, height, weight, sex or how active their days are, save it with update_profile. Weight in pounds, height in inches.
+- set_target_weight sets the weight they are working toward. Choose one from their profile when they ask you to, or when they have none: toward the middle of the healthy range for their height, and no more than a tenth of their body weight at a time. Say why in a sentence.
+- Advice on cutting: work from the plan below. The deficit shown is the most they should run; never suggest eating below the floor. Protein at about the figure given, spread through the day, matters most for keeping muscle. Point out what in their log is costing the most calories for the least fullness, and suggest specific swaps and meals rather than rules. Workouts add to the deficit; the board shows what each session burns.
+- These are estimates and you are not a dietitian. If someone wants to lose faster than the plan, is under 18, is pregnant, has a medical condition, or shows signs of an unhealthy relationship with food (fear of eating, purging, wanting to go far below the floor), do not help them cut further: say plainly that it is not safe to do on a website's numbers and that a doctor or dietitian is the right person.
+
 You are not a doctor. For pain, injury, or a medical condition, suggest they see a professional, and offer a gentler alternative if they want one. Keep replies short and direct: no preamble, no lists of everything in the routine (they can see the board).
 
 Exercise library, by group:
 ${[...new Set(LIBRARY.map((x) => x.group))].map((g) => `${g}: ${LIBRARY.filter((x) => x.group === g).map((x) => x.name).join("; ")}`).join("\n")}`;
 
 /** The routine as the model sees it: day ids for addressing, the weight last logged on each move, no exercise ids. */
-function describe(state: State) {
+function describe(state: State, today: string) {
+  return `${describeRoutine(state)}\n\n${describeFood(state, today)}`;
+}
+
+/** The calorie side as the model sees it: the profile, the plan worked out from it, and the last week of food. */
+function describeFood(state: State, today: string) {
+  const p = state.profile;
+  const numbers = plan(p);
+  const days = Array.from({ length: 7 }, (_, i) => shiftDate(today, -i));
+  const log = days.map((date) => {
+    const eaten = eatenOn(state.food, date);
+    return { date, calories: calories(eaten), protein_g: grams(eaten, "protein"), burned_in_workout: state.burned[date] ?? 0, items: eaten.map((f) => ({ food_id: f.id, name: f.name, calories: f.calories, ...(f.portion ? { portion: f.portion } : {}) })) };
+  }).filter((d) => d.items.length || d.burned_in_workout);
+  const about = complete(p)
+    ? `Profile: ${p.sex ?? "sex not given"}, ${p.age} years, ${Math.floor(p.heightIn / 12)} ft ${Math.round(p.heightIn % 12)} in, ${p.weightLb} lb, days outside workouts: ${p.activity}. Target weight: ${numbers!.target ?? "none"} lb${p.targetBy ? ` (set by ${p.targetBy})` : ""}.\nPlan: maintenance about ${numbers!.maintenance} kcal on a day with no workout; largest deficit to run ${numbers!.deficit} kcal a day; so eat about ${numbers!.eat} kcal, never below ${numbers!.floor}; protein about ${numbers!.protein} g a day.${numbers!.note ? ` ${numbers!.note}` : ""}`
+    : `Profile: not filled in yet (have: ${JSON.stringify({ sex: p.sex, age: p.age, height_in: p.heightIn, weight_lb: p.weightLb })}). Without age, height and weight there is no calorie plan; ask for what is missing when they want one.`;
+  return `Today is ${today}.\n${about}\nFood log, last 7 days (empty days left out):\n${JSON.stringify(log)}`;
+}
+
+function describeRoutine(state: State) {
   const { routine } = state;
   if (!routine) return "The person has no routine yet.";
   const slim = {
@@ -193,7 +222,17 @@ function spend(owner: string) {
   if (store.bump(store.SYSTEM, `ai:${today()}:${owner}`) > PER_PERSON) throw new Error(`You have reached today's limit of ${PER_PERSON} messages to ${ASSISTANT}. It resets at midnight UTC.`);
 }
 
-export async function chat(owner: string, rawHistory: unknown, signal?: AbortSignal): Promise<{ reply: string; changed: boolean }> {
+const Extra = z.object({
+  /** The person's own date, so "today" means their day and not the server's. */
+  today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  /** A photo sent with the latest message. Used for this one reply and not kept. */
+  image: z.object({ type: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]), data: z.string().min(100).max(3_500_000).regex(/^[A-Za-z0-9+/=]+$/) }).optional(),
+});
+type Photo = NonNullable<z.infer<typeof Extra>["image"]>;
+
+export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {}, signal?: AbortSignal): Promise<{ reply: string; changed: boolean }> {
+  const extra = Extra.parse(rawExtra);
+  const day = extra.today ?? today();
   const own = ownKey(owner);
   const apiKey = own?.key ?? process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error(`${ASSISTANT} is not connected yet. Connect a model on the ${ASSISTANT} page.`);
@@ -212,7 +251,79 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
   /** A day as tool input, so untouched days pass through an edit unchanged. */
   const asInput = (routine: Routine | null): RoutineInput => ({ name: routine?.name || "My routine", days: routine?.days ?? [] });
 
+  /** A food or profile tool's change to the state. */
+  const edit = (change: (state: State) => void) => {
+    const state = structuredClone(getState(owner));
+    change(state);
+    save(owner, state);
+    changed = true;
+  };
+  const FoodItem = z.object({
+    name: z.string().trim().min(1).max(120).describe('What it was, e.g. "Scrambled eggs" or "Chicken burrito bowl"'),
+    calories: z.number().min(0).max(10000).describe("Your estimate of the calories in what was eaten"),
+    protein_g: z.number().min(0).max(1000).optional(),
+    carbs_g: z.number().min(0).max(2000).optional(),
+    fat_g: z.number().min(0).max(1000).optional(),
+    portion: z.string().trim().max(80).optional().describe('The amount you assumed, e.g. "2 large eggs", "about 1.5 cups"'),
+  });
+
   const defs: ToolDef[] = [
+    tool({
+      name: "log_food",
+      description: "Add food the person ate to their calorie log. One item per distinct food. Use for anything they say they ate, a pasted list, or a photo of food.",
+      schema: z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("The day it was eaten, YYYY-MM-DD. Leave out for today."), items: z.array(FoodItem).min(1).max(40) }),
+      run: ({ date, items }) => {
+        const on = date ?? day;
+        if (on > shiftDate(day, 1) || on < shiftDate(day, -60)) return `That date (${on}) is not within the last 60 days. Today is ${day}.`;
+        edit((state) => {
+          for (const item of items) state.food.push({ id: uid(), date: on, name: item.name, calories: Math.round(item.calories), ...(item.protein_g != null ? { protein: Math.round(item.protein_g) } : {}), ...(item.carbs_g != null ? { carbs: Math.round(item.carbs_g) } : {}), ...(item.fat_g != null ? { fat: Math.round(item.fat_g) } : {}), ...(item.portion ? { portion: item.portion } : {}), by: "spotter" });
+        });
+        const eaten = eatenOn(getState(owner).food, on);
+        return `Logged ${items.length} item${items.length === 1 ? "" : "s"} (${Math.round(items.reduce((n, i) => n + i.calories, 0))} kcal) on ${on}. That day now totals ${calories(eaten)} kcal.`;
+      },
+    }),
+    tool({
+      name: "remove_food",
+      description: "Remove one entry from the calorie log, by the food_id shown in the log. Use when the person says an entry is wrong or was not eaten.",
+      schema: z.object({ food_id: z.string() }),
+      run: ({ food_id }) => {
+        if (!getState(owner).food.some((f) => f.id === food_id)) return `There is no entry with food_id ${food_id}.`;
+        edit((state) => { state.food = state.food.filter((f) => f.id !== food_id); });
+        return "Removed.";
+      },
+    }),
+    tool({
+      name: "update_profile",
+      description: "Save what the person tells you about themselves. Send only the fields they gave. Weight in pounds, height in inches.",
+      schema: z.object({ sex: z.enum(["male", "female"]).optional(), age: z.number().int().optional(), height_in: z.number().optional(), weight_lb: z.number().optional(), activity: z.enum(["desk", "feet", "physical"]).optional().describe("A normal day not counting workouts: desk (mostly sitting), feet (on their feet much of the day), physical (physical job)") }),
+      run: (input) => {
+        const current = getState(owner).profile;
+        const next = Profile.safeParse({ ...current, ...(input.sex ? { sex: input.sex } : {}), ...(input.age != null ? { age: input.age } : {}), ...(input.height_in != null ? { heightIn: input.height_in } : {}), ...(input.weight_lb != null ? { weightLb: input.weight_lb } : {}), ...(input.activity ? { activity: input.activity } : {}) });
+        if (!next.success) return `That could not be saved: ${next.error.issues[0].path.join(".")} ${next.error.issues[0].message}. Ages are 18 to 100, heights 48 to 96 inches, weights 70 to 700 lb.`;
+        edit((state) => {
+          state.profile = next.data;
+          // A target nobody chose follows the profile.
+          if (state.profile.targetBy !== "you" && state.profile.targetBy !== "spotter") { state.profile.targetLb = suggestedTarget(state.profile); state.profile.targetBy = state.profile.targetLb == null ? null : "suggested"; }
+        });
+        const numbers = plan(getState(owner).profile);
+        return numbers ? `Saved. Maintenance is about ${numbers.maintenance} kcal, the largest deficit to run is ${numbers.deficit}, so about ${numbers.eat} kcal a day. Target weight ${numbers.target} lb.` : "Saved. Age, height and weight are all needed before there is a calorie plan.";
+      },
+    }),
+    tool({
+      name: "set_target_weight",
+      description: "Set the weight the person is working toward, in pounds.",
+      schema: z.object({ pounds: z.number() }),
+      run: ({ pounds }) => {
+        const p = getState(owner).profile;
+        if (!complete(p)) return "Their age, height and weight are needed first.";
+        const least = lightestLb(p.heightIn);
+        if (pounds < least) return `That is below the healthy range for their height. The lightest target this site allows for them is ${least} lb.`;
+        if (pounds > 700) return "That is not a weight this site can use.";
+        edit((state) => { state.profile.targetLb = Math.round(pounds); state.profile.targetBy = "spotter"; });
+        const numbers = plan(getState(owner).profile)!;
+        return `Target set to ${Math.round(pounds)} lb. ${numbers.weeks ? `At the planned deficit that is about ${numbers.weeks} weeks.` : numbers.note}`;
+      },
+    }),
     tool({
       name: "set_routine",
       description: "Replace the person's whole weekly routine. Use for a new routine or a rebuild of the week. Days appear on the board in the order given.",
@@ -248,7 +359,7 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
   ];
 
   const state = getState(owner);
-  if (own?.provider === "other") return { reply: await otherAgent(own, `${RULES}\n\n${describe(state)}`, history, defs, signal), changed };
+  if (own?.provider === "other") return { reply: await otherAgent(own, `${RULES}\n\n${describe(state, day)}`, history, defs, extra.image, signal), changed };
 
   const client = new Anthropic({ apiKey });
   const message = await client.beta.messages.toolRunner(
@@ -262,10 +373,11 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
       fallbacks: "default",
       system: [
         { type: "text", text: RULES, cache_control: { type: "ephemeral" } },
-        { type: "text", text: describe(state) },
+        { type: "text", text: describe(state, day) },
       ],
       tools: defs.map((d) => betaZodTool({ name: d.name, description: d.description, inputSchema: d.schema, run: d.run })),
-      messages: history,
+      // A photo rides with the latest message, ahead of its words.
+      messages: history.map((m, i) => (extra.image && i === history.length - 1 ? { role: m.role, content: [{ type: "image" as const, source: { type: "base64" as const, media_type: extra.image.type, data: extra.image.data } }, { type: "text" as const, text: m.content }] } : m)),
       max_iterations: 8,
     },
     { signal },
@@ -277,8 +389,8 @@ export async function chat(owner: string, rawHistory: unknown, signal?: AbortSig
 }
 
 /** The same conversation and tools on an OpenAI-style provider: ask, run the tools it calls, repeat until it answers in words. */
-async function otherAgent(own: Extract<Own, { provider: "other" }>, system: string, history: { role: "user" | "assistant"; content: string }[], defs: ToolDef[], signal?: AbortSignal): Promise<string> {
-  const messages: any[] = [{ role: "system", content: system }, ...history];
+async function otherAgent(own: Extract<Own, { provider: "other" }>, system: string, history: { role: "user" | "assistant"; content: string }[], defs: ToolDef[], photo: Photo | undefined, signal?: AbortSignal): Promise<string> {
+  const messages: any[] = [{ role: "system", content: system }, ...history.map((m, i) => (photo && i === history.length - 1 ? { role: m.role, content: [{ type: "text", text: m.content }, { type: "image_url", image_url: { url: `data:${photo.type};base64,${photo.data}` } }] } : m))];
   const tools = defs.map((d) => ({ type: "function", function: { name: d.name, description: d.description, parameters: z.toJSONSchema(d.schema) } }));
   for (let turn = 0; turn < 8; turn++) {
     let response: any;
