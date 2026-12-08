@@ -71,6 +71,13 @@ class ProviderError extends Error {
   }
 }
 
+/** The connected model cannot take a photo. */
+class NoPictures extends Error {
+  constructor(provider: string, model: string) {
+    super(`${provider}'s model (${model}) cannot read pictures, so nothing was logged from the photo. Type what you ate instead and it will work. To log from photos, load a vision model on ${provider}, or connect Claude.`);
+  }
+}
+
 /** One call to a provider's API. Throws ProviderError for anything but a JSON reply with a success status. */
 async function callProvider(p: { name: string; baseUrl: string; key: string }, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
   const limit = AbortSignal.timeout(180_000);
@@ -172,6 +179,7 @@ Writing a routine:
 
 Food and calories. WakeSet also has a Calorie page: the person's age, height and weight, a target weight, a daily calorie plan worked out from those, and a log of what they eat. The plan and the log are given to you below.
 - When the person tells you what they ate, pastes a list of food, or sends a photo of food, log it with log_food: one item per distinct food, with your best estimate of calories and, where you can, protein, carbs and fat in grams. Estimate from typical portions; when a portion is unclear from the words or the photo, assume an ordinary serving and say what you assumed. Do not ask before logging unless you truly cannot tell what the food is. Then reply with what you logged and the total, in a line or two.
+- Several photos sent together are one meal or one day's food unless the person says otherwise: log everything across them, once each, without counting the same plate twice when it appears in two photos.
 - A photo is hard to judge exactly. Say "about", and name the one thing that would change the number most (oil, sauce, portion size).
 - Use the date they mean: "today" is the date given below; "yesterday" and named days are worked out from it.
 - When they tell you their age, height, weight, sex or how active their days are, save it with update_profile. Weight in pounds, height in inches.
@@ -226,17 +234,21 @@ function spend(owner: string) {
   if (store.bump(store.SYSTEM, `ai:${today()}:${owner}`) > PER_PERSON) throw new Error(`You have reached today's limit of ${PER_PERSON} messages to ${ASSISTANT}. It resets at midnight UTC.`);
 }
 
+const Picture = z.object({ type: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]), data: z.string().min(100).max(3_500_000).regex(/^[A-Za-z0-9+/=]+$/) });
 const Extra = z.object({
   /** The person's own date, so "today" means their day and not the server's. */
   today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  /** A photo sent with the latest message. Used for this one reply and not kept. */
-  image: z.object({ type: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]), data: z.string().min(100).max(3_500_000).regex(/^[A-Za-z0-9+/=]+$/) }).optional(),
+  /** Photos sent with the latest message, up to four. Used for this one reply and not kept. */
+  images: z.array(Picture).max(4).optional(),
+  /** One photo, as pages loaded before several were allowed still send it. */
+  image: Picture.optional(),
 });
-type Photo = NonNullable<z.infer<typeof Extra>["image"]>;
+type Photo = z.infer<typeof Picture>;
 
 export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {}, signal?: AbortSignal): Promise<{ reply: string; changed: boolean }> {
   const extra = Extra.parse(rawExtra);
   const day = extra.today ?? today();
+  const photos: Photo[] = extra.images?.length ? extra.images : extra.image ? [extra.image] : [];
   const own = ownKey(owner);
   const apiKey = own?.key ?? process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error(`${ASSISTANT} is not connected yet. Connect a model on the ${ASSISTANT} page.`);
@@ -363,7 +375,15 @@ export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown
   ];
 
   const state = getState(owner);
-  if (own?.provider === "other") return { reply: await otherAgent(own, `${own.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, extra.image, signal), changed };
+  if (own?.provider === "other") {
+    try {
+      return { reply: await otherAgent(own, `${own.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, photos, signal), changed };
+    } catch (error) {
+      // A text-only model answers a photo with an error of its own. Say what that means instead of passing its wording on.
+      if (photos.length && error instanceof ProviderError && error.status >= 400 && /image|vision|multimodal|mmproj|modalit/i.test(error.message)) throw new NoPictures(own.name, own.model);
+      throw error;
+    }
+  }
 
   const client = new Anthropic({ apiKey });
   const message = await client.beta.messages.toolRunner(
@@ -380,8 +400,8 @@ export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown
         { type: "text", text: describe(state, day) },
       ],
       tools: defs.map((d) => betaZodTool({ name: d.name, description: d.description, inputSchema: d.schema, run: d.run })),
-      // A photo rides with the latest message, ahead of its words.
-      messages: history.map((m, i) => (extra.image && i === history.length - 1 ? { role: m.role, content: [{ type: "image" as const, source: { type: "base64" as const, media_type: extra.image.type, data: extra.image.data } }, { type: "text" as const, text: m.content }] } : m)),
+      // Photos ride with the latest message, ahead of its words.
+      messages: history.map((m, i) => (photos.length && i === history.length - 1 ? { role: m.role, content: [...photos.map((photo) => ({ type: "image" as const, source: { type: "base64" as const, media_type: photo.type, data: photo.data } })), { type: "text" as const, text: m.content }] } : m)),
       max_iterations: 8,
     },
     { signal },
@@ -393,8 +413,8 @@ export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown
 }
 
 /** The same conversation and tools on an OpenAI-style provider: ask, run the tools it calls, repeat until it answers in words. */
-async function otherAgent(own: Extract<Own, { provider: "other" }>, system: string, history: { role: "user" | "assistant"; content: string }[], defs: ToolDef[], photo: Photo | undefined, signal?: AbortSignal): Promise<string> {
-  const messages: any[] = [{ role: "system", content: system }, ...history.map((m, i) => (photo && i === history.length - 1 ? { role: m.role, content: [{ type: "text", text: m.content }, { type: "image_url", image_url: { url: `data:${photo.type};base64,${photo.data}` } }] } : m))];
+async function otherAgent(own: Extract<Own, { provider: "other" }>, system: string, history: { role: "user" | "assistant"; content: string }[], defs: ToolDef[], photos: Photo[], signal?: AbortSignal): Promise<string> {
+  const messages: any[] = [{ role: "system", content: system }, ...history.map((m, i) => (photos.length && i === history.length - 1 ? { role: m.role, content: [{ type: "text", text: m.content }, ...photos.map((photo) => ({ type: "image_url", image_url: { url: `data:${photo.type};base64,${photo.data}` } }))] } : m))];
   const tools = defs.map((d) => ({ type: "function", function: { name: d.name, description: d.description, parameters: z.toJSONSchema(d.schema) } }));
   for (let turn = 0; turn < 8; turn++) {
     let response: any;

@@ -13,3 +13,17 @@ export async function toPhoto(file: File): Promise<Photo> {
   const preview = canvas.toDataURL("image/jpeg", 0.8);
   return { type: "image/jpeg", data: preview.slice(preview.indexOf(",") + 1), preview };
 }
+
+export const MOST_PHOTOS = 4;
+
+/** Adds the chosen files to the photos already picked, up to the most one message can carry. */
+export async function addPhotos(have: Photo[], files: FileList | null): Promise<{ photos: Photo[]; note: string }> {
+  const chosen = Array.from(files ?? []);
+  const room = MOST_PHOTOS - have.length;
+  const photos = [...have];
+  let note = chosen.length > room ? `Up to ${MOST_PHOTOS} photos at a time. The rest were left out.` : "";
+  for (const file of chosen.slice(0, Math.max(0, room))) {
+    try { photos.push(await toPhoto(file)); } catch (e) { note = (e as Error).message; }
+  }
+  return { photos, note };
+}
