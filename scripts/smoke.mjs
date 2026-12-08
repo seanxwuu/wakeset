@@ -16,6 +16,10 @@ const GOOD_KEY = "sk-ant-smoke-test-key-0123456789abcdWXYZ";
 const OTHER_TOKEN = "odysseus-token-abcdef123456QRST";
 let sawNoThink = false;
 let photosSeen = 0;
+let photoModel = "";
+let photoMaxTokens;
+let mainModelSawPhoto = false;
+let describedTo = "";
 const bearer = (req) => String(req.headers.authorization ?? "").replace(/^Bearer /, "");
 const fake = http.createServer((req, res) => {
   let raw = "";
@@ -34,6 +38,11 @@ const fake = http.createServer((req, res) => {
       photosSeen = Array.isArray(last) ? last.filter((part) => part.type === "image_url").length : 0;
       const photo = Array.isArray(last) && last.some((part) => part.type === "image_url" && String(part.image_url?.url).startsWith("data:image/jpeg;base64,"));
       if (body.tools) sawNoThink = String(body.messages?.[0]?.content ?? "").startsWith("/no_think\n");
+      if (photo) { photoModel = body.model; photoMaxTokens = body.max_tokens; }
+      if (body.model === "odysseus-1" && Array.isArray(last)) mainModelSawPhoto = photo || mainModelSawPhoto;
+      if (/described them as follows/.test(words)) describedTo = body.model;
+      // A model that can see but cannot call tools: it refuses tool definitions and otherwise describes the photo.
+      if (body.model === "vl-notools") return body.tools ? send(400, { error: { message: "this model does not support tools" } }) : send(200, { choices: [{ message: { role: "assistant", content: photo ? "One chicken burrito, about 1 large." : "ok" } }] });
       // Asked to play a text-only model, it answers a photo the way a llama.cpp server with no vision part does.
       if (photo && /text-only/.test(words)) return send(500, { error: { message: "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj", type: "api_error" } });
       const call = (name, args) => send(200, { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] });
@@ -179,6 +188,20 @@ try {
   await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photos." }], today, images: [jpeg, jpeg, jpeg] });
   check("several photos reach the model together", photosSeen === 3);
   check("more than four photos are refused", (await phone.call("POST", "chat", { history: [{ role: "user", content: "hi" }], today, images: [jpeg, jpeg, jpeg, jpeg, jpeg] })).status !== 200);
+  // A separate model for photos on the same server.
+  check("a photo model that does not exist is refused", (await phone.call("PUT", "key/models", { model: "odysseus-1", visionModel: "bad name!" })).status === 400);
+  const two = await phone.call("PUT", "key/models", { model: "odysseus-1", visionModel: "odysseus-vl" });
+  check("the photo model is saved without the token being sent again", two.status === 200 && two.body.visionModel === "odysseus-vl" && two.body.model === "odysseus-1" && two.body.last4 === OTHER_TOKEN.slice(-4));
+  mainModelSawPhoto = false;
+  await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, images: [jpeg] });
+  check("a message with a photo goes to the photo model, with a cap on its answer", photoModel === "odysseus-vl" && photoMaxTokens === 1500 && mainModelSawPhoto === false);
+  await phone.call("POST", "chat", { history: [{ role: "user", content: "Write me a routine" }], today });
+  await phone.call("PUT", "key/models", { model: "odysseus-1", visionModel: "vl-notools" });
+  const countBefore = (await fresh()).food.length;
+  const relayed = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, images: [jpeg] });
+  check("a photo model without tool calls describes the photo and the main model logs it", relayed.status === 200 && relayed.body.changed === true && describedTo === "odysseus-1" && mainModelSawPhoto === false && (await fresh()).food.length === countBefore + 1);
+  await phone.call("PUT", "key/models", { model: "odysseus-1", visionModel: "" });
+  check("clearing the photo model sends photos to the main model again", (await phone.call("GET", "me")).body.key.visionModel === undefined);
   const blind = await phone.call("POST", "chat", { history: [{ role: "user", content: "text-only: log what I ate" }], today, image: { type: "image/jpeg", data: "/9j/".padEnd(400, "A") } });
   check("a model that cannot read pictures gets a plain explanation", blind.status === 502 && /cannot read pictures/.test(blind.body.error) && !/mmproj/.test(blind.body.error));
   check("something that is not a picture is refused", (await phone.call("POST", "chat", { history: [{ role: "user", content: "hi" }], today, image: { type: "text/html", data: "<script>".padEnd(400, "x") } })).status !== 200);

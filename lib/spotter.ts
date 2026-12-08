@@ -22,26 +22,28 @@ const PER_SITE = Number(process.env.WAKESET_AI_DAILY_TOTAL || 2000);
 // model, for example). The key or token is encrypted at rest, never sent back
 // to the browser, and used only for that person's messages. Without one, the
 // site's Claude key (ANTHROPIC_API_KEY) is used if the site has one.
-type SavedKey = { value: string; last4: string; savedAt: string; provider?: "claude" | "other"; name?: string; baseUrl?: string; model?: string; /** Ask the model to skip its thinking step. On unless switched off, including for connections saved before the choice existed. */ noThink?: boolean };
-type Own = { key: string; last4: string } & ({ provider: "claude" } | { provider: "other"; name: string; baseUrl: string; model: string; noThink: boolean });
+type SavedKey = { value: string; last4: string; savedAt: string; provider?: "claude" | "other"; name?: string; baseUrl?: string; model?: string; /** A second model on the same server that can read pictures. Messages with photos go to it. */ visionModel?: string; /** Ask the model to skip its thinking step. On unless switched off, including for connections saved before the choice existed. */ noThink?: boolean };
+type Own = { key: string; last4: string } & ({ provider: "claude" } | { provider: "other"; name: string; baseUrl: string; model: string; visionModel?: string; noThink: boolean });
 const KEY_DOC = "ai-key";
 // Qwen-style models read this at the top of their instructions as "answer without a thinking step", which makes a
 // self-hosted model much quicker. Models that do not know it see a stray word and carry on.
 const NO_THINK = "/no_think\n";
 const CLAUDE = "Claude (Anthropic)";
+// A small machine that holds one model at a time has to unload one and load the other, which can take minutes.
+const SLOW = 300_000;
 
 function ownKey(owner: string): Own | null {
   const saved = store.read<SavedKey | null>(owner, KEY_DOC, null);
   const key = saved ? decrypt(saved.value) : undefined;
   if (!saved || !key) return null;
-  if (saved.provider === "other" && saved.baseUrl && saved.model) return { key, last4: saved.last4, provider: "other", name: saved.name || "Your model", baseUrl: saved.baseUrl, model: saved.model, noThink: saved.noThink !== false };
+  if (saved.provider === "other" && saved.baseUrl && saved.model) return { key, last4: saved.last4, provider: "other", name: saved.name || "Your model", baseUrl: saved.baseUrl, model: saved.model, ...(saved.visionModel ? { visionModel: saved.visionModel } : {}), noThink: saved.noThink !== false };
   return { key, last4: saved.last4, provider: "claude" };
 }
 
 /** What the browser may know about the connection: whose it is, the provider and model, and the last four characters. Never the key. */
-export function connection(owner: string): { source: "yours" | "site" | null; last4?: string; provider: "claude" | "other"; name: string; model: string; address?: string; noThink?: boolean } {
+export function connection(owner: string): { source: "yours" | "site" | null; last4?: string; provider: "claude" | "other"; name: string; model: string; address?: string; noThink?: boolean; visionModel?: string } {
   const own = ownKey(owner);
-  if (own?.provider === "other") return { source: "yours", last4: own.last4, provider: "other", name: own.name, model: own.model, address: new URL(own.baseUrl).host, noThink: own.noThink };
+  if (own?.provider === "other") return { source: "yours", last4: own.last4, provider: "other", name: own.name, model: own.model, address: new URL(own.baseUrl).host, noThink: own.noThink, ...(own.visionModel ? { visionModel: own.visionModel } : {}) };
   if (own) return { source: "yours", last4: own.last4, provider: "claude", name: CLAUDE, model: MODEL };
   return { source: process.env.ANTHROPIC_API_KEY ? "site" : null, provider: "claude", name: CLAUDE, model: MODEL };
 }
@@ -74,13 +76,13 @@ class ProviderError extends Error {
 /** The connected model cannot take a photo. */
 class NoPictures extends Error {
   constructor(provider: string, model: string) {
-    super(`${provider}'s model (${model}) cannot read pictures, so nothing was logged from the photo. Type what you ate instead and it will work. To log from photos, load a vision model on ${provider}, or connect Claude.`);
+    super(`${provider}'s model (${model}) cannot read pictures, so nothing was logged from the photo. Type what you ate instead and it will work. To log from photos, set a model that can see as the model for photos on the Spotter page, or connect Claude.`);
   }
 }
 
 /** One call to a provider's API. Throws ProviderError for anything but a JSON reply with a success status. */
-async function callProvider(p: { name: string; baseUrl: string; key: string }, path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
-  const limit = AbortSignal.timeout(180_000);
+async function callProvider(p: { name: string; baseUrl: string; key: string }, path: string, body?: unknown, signal?: AbortSignal, wait = 180_000): Promise<any> {
+  const limit = AbortSignal.timeout(wait);
   let response: Response;
   try {
     response = await userFetch(`${p.baseUrl}${path}`, {
@@ -104,11 +106,13 @@ async function callProvider(p: { name: string; baseUrl: string; key: string }, p
   }
 }
 
+const ModelName = z.string().trim().max(120).regex(/^[\w.:/@+-]*$/, "That model name has characters a model name cannot have.");
 const Other = z.object({
   name: z.string().trim().min(1, "Give the provider a name.").max(40),
   baseUrl: z.string().trim().min(1, "Enter the server address.").max(300),
   model: z.string().trim().max(120).regex(/^[\w.:/@+-]*$/, "That model name has characters a model name cannot have."),
   key: z.string().trim().min(4, "Paste the token.").max(600).regex(/^\S+$/, "A token has no spaces in it."),
+  visionModel: ModelName.optional(),
   noThink: z.boolean().optional(),
 });
 
@@ -138,8 +142,33 @@ async function connectOther(owner: string, input: unknown) {
   const answer = await callProvider({ name, baseUrl, key }, "/chat/completions", { model, messages: [{ role: "user", content: "Reply with the word ok." }] }).catch((e) => explain(e, model));
   if (!answer?.choices?.[0]?.message) throw new Error(`${name} answered, but not in the form a chat model does. Check the server address.`);
 
-  store.write(owner, KEY_DOC, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString(), provider: "other", name, baseUrl, model, noThink: parsed.data.noThink !== false } satisfies SavedKey);
+  const visionModel = parsed.data.visionModel || undefined;
+  if (visionModel && visionModel !== model) await callProvider({ name, baseUrl, key }, "/chat/completions", { model: visionModel, messages: [{ role: "user", content: "Reply with the word ok." }], max_tokens: 16 }, undefined, SLOW).catch((e) => explain(e, visionModel));
+  store.write(owner, KEY_DOC, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString(), provider: "other", name, baseUrl, model, ...(visionModel ? { visionModel } : {}), noThink: parsed.data.noThink !== false } satisfies SavedKey);
   return { ...connection(owner), checked: true };
+}
+
+/** Changes which models an already connected provider uses, without the token being entered again. Each new name is tried first. */
+export async function setModels(owner: string, input: Record<string, unknown>) {
+  const own = ownKey(owner);
+  if (own?.provider !== "other") throw new Error("Connect another provider first.");
+  const names = z.object({ model: ModelName.min(1, "Name the model."), visionModel: ModelName.optional() }).safeParse(input);
+  if (!names.success) throw new Error(names.error.issues[0].message);
+  const { model } = names.data;
+  const visionModel = names.data.visionModel || undefined;
+  for (const name of new Set([model, visionModel])) {
+    if (!name || name === own.model || name === own.visionModel) continue;
+    try {
+      await callProvider(own, "/chat/completions", { model: name, messages: [{ role: "user", content: "Reply with the word ok." }], max_tokens: 16 }, undefined, SLOW);
+    } catch (error) {
+      if (!(error instanceof ProviderError)) throw error;
+      throw new Error(error.status === 404 ? `${own.name} has no model called "${name}".` : error.status === 0 || error.status === 502 ? error.message : `${own.name} could not run "${name}" (${error.status}): ${error.message}`);
+    }
+  }
+  const saved = store.read<SavedKey | null>(owner, KEY_DOC, null)!;
+  const { visionModel: _old, ...rest } = saved;
+  store.write(owner, KEY_DOC, { ...rest, model, ...(visionModel ? { visionModel } : {}) } satisfies SavedKey);
+  return connection(owner);
 }
 
 /** Connects whatever the Spotter page sent: a Claude key, or another provider's address and token. */
@@ -377,10 +406,12 @@ export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown
   const state = getState(owner);
   if (own?.provider === "other") {
     try {
-      return { reply: await otherAgent(own, `${own.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, photos, signal), changed };
+      const reply = await otherAgent(own, `${own.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, photos, signal);
+      // No words back is fine after a change, and a sign of trouble otherwise.
+      return { reply: reply || (changed ? "Done." : `${own.name} gave an empty answer. If the model is a thinking variant, use its instruct version.`), changed };
     } catch (error) {
       // A text-only model answers a photo with an error of its own. Say what that means instead of passing its wording on.
-      if (photos.length && error instanceof ProviderError && error.status >= 400 && /image|vision|multimodal|mmproj|modalit/i.test(error.message)) throw new NoPictures(own.name, own.model);
+      if (photos.length && error instanceof ProviderError && error.status >= 400 && /image|vision|multimodal|mmproj|modalit/i.test(error.message)) throw new NoPictures(own.name, own.visionModel ?? own.model);
       throw error;
     }
   }
@@ -414,18 +445,32 @@ export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown
 
 /** The same conversation and tools on an OpenAI-style provider: ask, run the tools it calls, repeat until it answers in words. */
 async function otherAgent(own: Extract<Own, { provider: "other" }>, system: string, history: { role: "user" | "assistant"; content: string }[], defs: ToolDef[], photos: Photo[], signal?: AbortSignal): Promise<string> {
-  const messages: any[] = [{ role: "system", content: system }, ...history.map((m, i) => (photos.length && i === history.length - 1 ? { role: m.role, content: [{ type: "text", text: m.content }, ...photos.map((photo) => ({ type: "image_url", image_url: { url: `data:${photo.type};base64,${photo.data}` } }))] } : m))];
+  const pictures = photos.map((photo) => ({ type: "image_url", image_url: { url: `data:${photo.type};base64,${photo.data}` } }));
+  const messages: any[] = [{ role: "system", content: system }, ...history.map((m, i) => (photos.length && i === history.length - 1 ? { role: m.role, content: [{ type: "text", text: m.content }, ...pictures] } : m))];
   const tools = defs.map((d) => ({ type: "function", function: { name: d.name, description: d.description, parameters: z.toJSONSchema(d.schema) } }));
+  // A message with photos goes to the model that can see, when one is set. Reading a photo needs only a short answer, and may have to wait for that model to load.
+  const model = photos.length && own.visionModel ? own.visionModel : own.model;
+  const more = photos.length ? { max_tokens: 1500 } : {};
+  const wait = photos.length ? SLOW : undefined;
   for (let turn = 0; turn < 8; turn++) {
     let response: any;
     try {
-      response = await callProvider(own, "/chat/completions", { model: own.model, messages, tools }, signal);
+      response = await callProvider(own, "/chat/completions", { model, messages, tools, ...more }, signal, wait);
     } catch (error) {
+      const noTools = turn === 0 && error instanceof ProviderError && [400, 404, 422, 501].includes(error.status);
+      // The model that can see may not be able to call tools. Then it only describes the photos, and the usual model logs from its description.
+      if (noTools && photos.length && model !== own.model && !/image|vision|multimodal|mmproj|modalit/i.test((error as Error).message)) {
+        const seen = await callProvider(own, "/chat/completions", { model, max_tokens: 700, messages: [{ role: "user", content: [{ type: "text", text: "These are photos of food someone ate. List each distinct food once, with your best estimate of the amount, in plain text. If text on packaging shows calories or serving size, include it. No preamble." }, ...pictures] }] }, signal, SLOW);
+        const described = String(seen?.choices?.[0]?.message?.content ?? "").trim();
+        if (!described) throw new ProviderError(own.name, 502, `${model} looked at the photo and returned nothing. If it is a thinking variant of the model, use its instruct version.`);
+        const last = history.at(-1)!;
+        return otherAgent(own, system, [...history.slice(0, -1), { role: last.role, content: `${last.content}\n\n(The person sent ${photos.length} photo${photos.length === 1 ? "" : "s"}. You cannot see them; a vision model described them as follows.)\n${described}` }], defs, [], signal);
+      }
       // Some models reject tool definitions outright. Fall back to answering questions without changing anything.
-      if (turn === 0 && error instanceof ProviderError && [400, 404, 422, 501].includes(error.status)) {
-        const plain = await callProvider(own, "/chat/completions", { model: own.model, messages: [{ role: "system", content: `${system}\n\nIn this conversation you cannot use tools, so you cannot change the routine. Answer from what is above and tell the person to make changes in Build.` }, ...history] }, signal);
+      if (noTools && !photos.length) {
+        const plain = await callProvider(own, "/chat/completions", { model, messages: [{ role: "system", content: `${system}\n\nIn this conversation you cannot use tools, so you cannot change the routine. Answer from what is above and tell the person to make changes in Build.` }, ...history] }, signal);
         const text = String(plain?.choices?.[0]?.message?.content ?? "").trim();
-        return `${text || "(no reply)"}\n\n(${own.model} cannot change your routine here, because it does not support tool calls. It can only answer questions; make changes in Build, or connect a model that supports tools.)`;
+        return `${text || "(no reply)"}\n\n(${model} cannot change your routine here, because it does not support tool calls. It can only answer questions; make changes in Build, or connect a model that supports tools.)`;
       }
       throw error;
     }
@@ -433,7 +478,7 @@ async function otherAgent(own: Extract<Own, { provider: "other" }>, system: stri
     if (!message) throw new ProviderError(own.name, 502, `${own.name} returned no message.`);
     messages.push(message);
     const calls: any[] = message.tool_calls ?? [];
-    if (!calls.length) return String(message.content ?? "").trim() || "Done.";
+    if (!calls.length) return String(message.content ?? "").trim();
     for (const call of calls) {
       const def = defs.find((d) => d.name === call?.function?.name);
       let content: string;

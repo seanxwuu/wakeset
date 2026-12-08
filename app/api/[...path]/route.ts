@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import * as auth from "@/lib/auth";
-import { chat, connectKey, connection, disconnectKey, spotterError } from "@/lib/spotter";
+import { chat, connectKey, connection, disconnectKey, setModels, spotterError } from "@/lib/spotter";
 import { Conflict, getState, putState } from "@/lib/state";
 import { ASSISTANT } from "@/lib/types";
 
@@ -70,8 +70,11 @@ async function handle(request: Request, path: string[], me: auth.Identity, addre
 
     // The person's own model for the assistant: a Claude key, or another provider's address and token. The key itself never comes back.
     case "PUT key":
-      if (overLimit(`key:${address}`, 10, 10 * 60_000)) throw new Refused("Too many tries. Wait a few minutes.", 429);
+      if (overLimit(`key:${address}`, 30, 10 * 60_000)) throw new Refused("Too many tries. Wait a few minutes.", 429);
       return { body: await connectKey(me.id, await body()) };
+    case "PUT key/models":
+      if (overLimit(`key:${address}`, 30, 10 * 60_000)) throw new Refused("Too many tries. Wait a few minutes.", 429);
+      return { body: await setModels(me.id, await body()) };
     case "DELETE key":
       return { body: disconnectKey(me.id) };
     case "GET state":
