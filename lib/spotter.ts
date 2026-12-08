@@ -22,23 +22,26 @@ const PER_SITE = Number(process.env.WAKESET_AI_DAILY_TOTAL || 2000);
 // model, for example). The key or token is encrypted at rest, never sent back
 // to the browser, and used only for that person's messages. Without one, the
 // site's Claude key (ANTHROPIC_API_KEY) is used if the site has one.
-type SavedKey = { value: string; last4: string; savedAt: string; provider?: "claude" | "other"; name?: string; baseUrl?: string; model?: string };
-type Own = { key: string; last4: string } & ({ provider: "claude" } | { provider: "other"; name: string; baseUrl: string; model: string });
+type SavedKey = { value: string; last4: string; savedAt: string; provider?: "claude" | "other"; name?: string; baseUrl?: string; model?: string; /** Ask the model to skip its thinking step. On unless switched off, including for connections saved before the choice existed. */ noThink?: boolean };
+type Own = { key: string; last4: string } & ({ provider: "claude" } | { provider: "other"; name: string; baseUrl: string; model: string; noThink: boolean });
 const KEY_DOC = "ai-key";
+// Qwen-style models read this at the top of their instructions as "answer without a thinking step", which makes a
+// self-hosted model much quicker. Models that do not know it see a stray word and carry on.
+const NO_THINK = "/no_think\n";
 const CLAUDE = "Claude (Anthropic)";
 
 function ownKey(owner: string): Own | null {
   const saved = store.read<SavedKey | null>(owner, KEY_DOC, null);
   const key = saved ? decrypt(saved.value) : undefined;
   if (!saved || !key) return null;
-  if (saved.provider === "other" && saved.baseUrl && saved.model) return { key, last4: saved.last4, provider: "other", name: saved.name || "Your model", baseUrl: saved.baseUrl, model: saved.model };
+  if (saved.provider === "other" && saved.baseUrl && saved.model) return { key, last4: saved.last4, provider: "other", name: saved.name || "Your model", baseUrl: saved.baseUrl, model: saved.model, noThink: saved.noThink !== false };
   return { key, last4: saved.last4, provider: "claude" };
 }
 
 /** What the browser may know about the connection: whose it is, the provider and model, and the last four characters. Never the key. */
-export function connection(owner: string): { source: "yours" | "site" | null; last4?: string; provider: "claude" | "other"; name: string; model: string; address?: string } {
+export function connection(owner: string): { source: "yours" | "site" | null; last4?: string; provider: "claude" | "other"; name: string; model: string; address?: string; noThink?: boolean } {
   const own = ownKey(owner);
-  if (own?.provider === "other") return { source: "yours", last4: own.last4, provider: "other", name: own.name, model: own.model, address: new URL(own.baseUrl).host };
+  if (own?.provider === "other") return { source: "yours", last4: own.last4, provider: "other", name: own.name, model: own.model, address: new URL(own.baseUrl).host, noThink: own.noThink };
   if (own) return { source: "yours", last4: own.last4, provider: "claude", name: CLAUDE, model: MODEL };
   return { source: process.env.ANTHROPIC_API_KEY ? "site" : null, provider: "claude", name: CLAUDE, model: MODEL };
 }
@@ -99,6 +102,7 @@ const Other = z.object({
   baseUrl: z.string().trim().min(1, "Enter the server address.").max(300),
   model: z.string().trim().max(120).regex(/^[\w.:/@+-]*$/, "That model name has characters a model name cannot have."),
   key: z.string().trim().min(4, "Paste the token.").max(600).regex(/^\S+$/, "A token has no spaces in it."),
+  noThink: z.boolean().optional(),
 });
 
 /** Checks another provider's address and token by asking its model for one word, then saves the connection. */
@@ -127,7 +131,7 @@ async function connectOther(owner: string, input: unknown) {
   const answer = await callProvider({ name, baseUrl, key }, "/chat/completions", { model, messages: [{ role: "user", content: "Reply with the word ok." }] }).catch((e) => explain(e, model));
   if (!answer?.choices?.[0]?.message) throw new Error(`${name} answered, but not in the form a chat model does. Check the server address.`);
 
-  store.write(owner, KEY_DOC, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString(), provider: "other", name, baseUrl, model } satisfies SavedKey);
+  store.write(owner, KEY_DOC, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString(), provider: "other", name, baseUrl, model, noThink: parsed.data.noThink !== false } satisfies SavedKey);
   return { ...connection(owner), checked: true };
 }
 
@@ -359,7 +363,7 @@ export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown
   ];
 
   const state = getState(owner);
-  if (own?.provider === "other") return { reply: await otherAgent(own, `${RULES}\n\n${describe(state, day)}`, history, defs, extra.image, signal), changed };
+  if (own?.provider === "other") return { reply: await otherAgent(own, `${own.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, extra.image, signal), changed };
 
   const client = new Anthropic({ apiKey });
   const message = await client.beta.messages.toolRunner(
