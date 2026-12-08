@@ -269,7 +269,8 @@ export function SpotterConnection() {
   const { me, reload, toast } = useBoard();
   const [provider, setProvider] = useState<"claude" | "other">("claude");
   const [key, setKey] = useState("");
-  const [other, setOther] = useState({ name: "", baseUrl: "", model: "", noThink: true });
+  const [other, setOther] = useState({ name: "", baseUrl: "", model: "", visionModel: "", noThink: true });
+  const [models, setModels] = useState<{ model: string; visionModel: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [replacing, setReplacing] = useState(false);
@@ -310,7 +311,10 @@ export function SpotterConnection() {
             {field("Name", other.name, (v) => setOther({ ...other, name: v }), "Odysseus AI", 40)}
             {field("Model (leave empty to use the server's first)", other.model, (v) => setOther({ ...other, model: v }), "", 120)}
           </div>
-          {field("Server address", other.baseUrl, (v) => setOther({ ...other, baseUrl: v }), "https://your-server.example/v1", 300)}
+          <div className="grid2">
+            {field("Server address", other.baseUrl, (v) => setOther({ ...other, baseUrl: v }), "https://your-server.example/v1", 300)}
+            {field("Model for photos (optional)", other.visionModel, (v) => setOther({ ...other, visionModel: v }), "a model that can see", 120)}
+          </div>
           <label className="tick"><input type="checkbox" checked={other.noThink} onChange={(e) => setOther({ ...other, noThink: e.target.checked })} />Skip the model's thinking step (much faster on Qwen-style models)</label>
         </>
       )}
@@ -333,18 +337,29 @@ export function SpotterConnection() {
         <div>
           <h3><span className={`dot ${source ? "on" : ""}`} />{source ? `${name} is connected` : `Connect ${name}`}</h3>
           {source === "yours" && me.key.provider === "claude" && <p className="quiet">Using your Claude API key ending <span className="mono">{last4}</span>.</p>}
-          {source === "yours" && me.key.provider === "other" && <p className="quiet">Using {me.key.name} at <span className="mono">{me.key.address}</span>, model <span className="mono">{me.key.model}</span>, token ending <span className="mono">{last4}</span>{me.key.noThink ? ", thinking step skipped" : ""}.</p>}
+          {source === "yours" && me.key.provider === "other" && <p className="quiet">Using {me.key.name} at <span className="mono">{me.key.address}</span>, model <span className="mono">{me.key.model}</span>, {me.key.visionModel ? <>photos read by <span className="mono">{me.key.visionModel}</span>, </> : ""}token ending <span className="mono">{last4}</span>{me.key.noThink ? ", thinking step skipped" : ""}.</p>}
           {source === "site" && <p className="quiet">This site provides {name}, with a daily message limit. Connect your own model to use your own allowance instead.</p>}
           {!source && <p className="quiet">{name} needs a model to run on: Claude, or one you host yourself.</p>}
         </div>
         {source === "yours" && !replacing && (
           <div className="row">
+            {me.key.provider === "other" && <button className="btn sm" onClick={() => setModels(models ? null : { model: me.key.model, visionModel: me.key.visionModel ?? "" })}>Models</button>}
             <button className="btn sm" onClick={() => setReplacing(true)}>Change</button>
             <button className="btn sm danger" disabled={busy} onClick={() => { if (confirm(`Disconnect? ${name} stops working until a model is connected again.`)) run(() => api("DELETE", "key"), "Disconnected"); }}>Disconnect</button>
           </div>
         )}
         {source === "site" && !replacing && <button className="btn sm" onClick={() => setReplacing(true)}>Use my own</button>}
       </div>
+      {models && source === "yours" && me.key.provider === "other" && !replacing && (
+        <form className="stack" onSubmit={(e) => { e.preventDefault(); run(async () => { await api("PUT", "key/models", models); setModels(null); return {}; }, "Models saved"); }}>
+          <div className="grid2">
+            {field("Model", models.model, (v) => setModels({ ...models, model: v }), "", 120)}
+            {field("Model for photos (optional)", models.visionModel, (v) => setModels({ ...models, visionModel: v }), "a model that can see", 120)}
+          </div>
+          <div className="row"><button className="btn primary" disabled={busy || !models.model.trim()}>{busy ? "Trying the models…" : "Save"}</button><button type="button" className="btn" onClick={() => setModels(null)}>Cancel</button></div>
+          <p className="quiet small">Messages with photos go to the model for photos; everything else goes to the main model. Leave the photo model empty to send everything to one model. A new name is tried before it is saved, which can take a minute on a machine that has to load it.</p>
+        </form>
+      )}
       {(!source || replacing) && form}
       {error && <p className="problem" role="alert">{error}</p>}
     </div>
