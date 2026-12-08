@@ -265,7 +265,7 @@ export function SpotterConnection() {
   const { me, reload, toast } = useBoard();
   const [provider, setProvider] = useState<"claude" | "other">("claude");
   const [key, setKey] = useState("");
-  const [other, setOther] = useState({ name: "", baseUrl: "", model: "" });
+  const [other, setOther] = useState({ name: "", baseUrl: "", model: "", noThink: true });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [replacing, setReplacing] = useState(false);
@@ -307,6 +307,7 @@ export function SpotterConnection() {
             {field("Model (leave empty to use the server's first)", other.model, (v) => setOther({ ...other, model: v }), "", 120)}
           </div>
           {field("Server address", other.baseUrl, (v) => setOther({ ...other, baseUrl: v }), "https://your-server.example/v1", 300)}
+          <label className="tick"><input type="checkbox" checked={other.noThink} onChange={(e) => setOther({ ...other, noThink: e.target.checked })} />Skip the model's thinking step (much faster on Qwen-style models)</label>
         </>
       )}
       <label className="f">{provider === "claude" ? "Claude API key" : "Token"}
@@ -328,7 +329,7 @@ export function SpotterConnection() {
         <div>
           <h3><span className={`dot ${source ? "on" : ""}`} />{source ? `${name} is connected` : `Connect ${name}`}</h3>
           {source === "yours" && me.key.provider === "claude" && <p className="quiet">Using your Claude API key ending <span className="mono">{last4}</span>.</p>}
-          {source === "yours" && me.key.provider === "other" && <p className="quiet">Using {me.key.name} at <span className="mono">{me.key.address}</span>, model <span className="mono">{me.key.model}</span>, token ending <span className="mono">{last4}</span>.</p>}
+          {source === "yours" && me.key.provider === "other" && <p className="quiet">Using {me.key.name} at <span className="mono">{me.key.address}</span>, model <span className="mono">{me.key.model}</span>, token ending <span className="mono">{last4}</span>{me.key.noThink ? ", thinking step skipped" : ""}.</p>}
           {source === "site" && <p className="quiet">This site provides {name}, with a daily message limit. Connect your own model to use your own allowance instead.</p>}
           {!source && <p className="quiet">{name} needs a model to run on: Claude, or one you host yourself.</p>}
         </div>

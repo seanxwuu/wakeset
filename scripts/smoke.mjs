@@ -14,6 +14,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wakeset-smoke-"));
 // A stand-in for Anthropic, so key checking is tested without the real service: it accepts one key and rejects the rest.
 const GOOD_KEY = "sk-ant-smoke-test-key-0123456789abcdWXYZ";
 const OTHER_TOKEN = "odysseus-token-abcdef123456QRST";
+let sawNoThink = false;
 const bearer = (req) => String(req.headers.authorization ?? "").replace(/^Bearer /, "");
 const fake = http.createServer((req, res) => {
   let raw = "";
@@ -30,6 +31,7 @@ const fake = http.createServer((req, res) => {
       const last = body.messages?.filter((m) => m.role === "user").at(-1)?.content;
       const words = Array.isArray(last) ? last.find((part) => part.type === "text")?.text ?? "" : String(last ?? "");
       const photo = Array.isArray(last) && last.some((part) => part.type === "image_url" && String(part.image_url?.url).startsWith("data:image/jpeg;base64,"));
+      if (body.tools) sawNoThink = String(body.messages?.[0]?.content ?? "").startsWith("/no_think\n");
       const call = (name, args) => send(200, { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] });
       if (body.tools && !used && /ate/.test(words)) return call("log_food", { items: [{ name: photo ? "Burrito from the photo" : "Two eggs and toast", calories: photo ? 700 : 320, protein_g: 20, portion: "1 plate" }] });
       if (body.tools && !used && /I am 30/.test(words)) return call("update_profile", { sex: "male", age: 30, height_in: 70, weight_lb: 180 });
@@ -152,6 +154,7 @@ try {
   await phone.call("PUT", "state", { ...(await phone.call("GET", "state")).body, routine: null });
   const asked = await phone.call("POST", "chat", { history: [{ role: "user", content: "Write me a routine" }] });
   check("the assistant runs on it and its tool call changes the routine", asked.status === 200 && asked.body.changed === true && /one-day routine/.test(asked.body.reply));
+  check("the model is asked to skip its thinking step", sawNoThink === true && (await phone.call("GET", "me")).body.key.noThink === true);
   check("the routine it wrote is saved", (await phone.call("GET", "state")).body.routine?.name === "From Odysseus");
 
   // Calories: the profile, the food log, and the assistant logging food from words and from a photo.
