@@ -15,6 +15,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wakeset-smoke-"));
 const GOOD_KEY = "sk-ant-smoke-test-key-0123456789abcdWXYZ";
 const OTHER_TOKEN = "odysseus-token-abcdef123456QRST";
 let sawNoThink = false;
+let photosSeen = 0;
 const bearer = (req) => String(req.headers.authorization ?? "").replace(/^Bearer /, "");
 const fake = http.createServer((req, res) => {
   let raw = "";
@@ -30,8 +31,11 @@ const fake = http.createServer((req, res) => {
       // What the person said last, and whether a photo came with it.
       const last = body.messages?.filter((m) => m.role === "user").at(-1)?.content;
       const words = Array.isArray(last) ? last.find((part) => part.type === "text")?.text ?? "" : String(last ?? "");
+      photosSeen = Array.isArray(last) ? last.filter((part) => part.type === "image_url").length : 0;
       const photo = Array.isArray(last) && last.some((part) => part.type === "image_url" && String(part.image_url?.url).startsWith("data:image/jpeg;base64,"));
       if (body.tools) sawNoThink = String(body.messages?.[0]?.content ?? "").startsWith("/no_think\n");
+      // Asked to play a text-only model, it answers a photo the way a llama.cpp server with no vision part does.
+      if (photo && /text-only/.test(words)) return send(500, { error: { message: "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj", type: "api_error" } });
       const call = (name, args) => send(200, { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] });
       if (body.tools && !used && /ate/.test(words)) return call("log_food", { items: [{ name: photo ? "Burrito from the photo" : "Two eggs and toast", calories: photo ? 700 : 320, protein_g: 20, portion: "1 plate" }] });
       if (body.tools && !used && /I am 30/.test(words)) return call("update_profile", { sex: "male", age: 30, height_in: 70, weight_lb: 180 });
@@ -171,6 +175,12 @@ try {
   check("food typed to the assistant is logged for today", typed.body.changed === true && (await fresh()).food.some((f) => f.name === "Two eggs and toast" && f.date === today && f.calories === 320 && f.by === "spotter"));
   const snapped = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, image: { type: "image/jpeg", data: "/9j/".padEnd(400, "A") } });
   check("a photo reaches the model and its food is logged", snapped.body.changed === true && (await fresh()).food.some((f) => f.name === "Burrito from the photo"));
+  const jpeg = { type: "image/jpeg", data: "/9j/".padEnd(400, "A") };
+  await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photos." }], today, images: [jpeg, jpeg, jpeg] });
+  check("several photos reach the model together", photosSeen === 3);
+  check("more than four photos are refused", (await phone.call("POST", "chat", { history: [{ role: "user", content: "hi" }], today, images: [jpeg, jpeg, jpeg, jpeg, jpeg] })).status !== 200);
+  const blind = await phone.call("POST", "chat", { history: [{ role: "user", content: "text-only: log what I ate" }], today, image: { type: "image/jpeg", data: "/9j/".padEnd(400, "A") } });
+  check("a model that cannot read pictures gets a plain explanation", blind.status === 502 && /cannot read pictures/.test(blind.body.error) && !/mmproj/.test(blind.body.error));
   check("something that is not a picture is refused", (await phone.call("POST", "chat", { history: [{ role: "user", content: "hi" }], today, image: { type: "text/html", data: "<script>".padEnd(400, "x") } })).status !== 200);
   const before = await fresh();
   const { profile, food, checkedOn, burned, ...older } = before;

@@ -288,6 +288,8 @@ button.tag { border: 0; cursor: pointer; font-size: 13px; padding: 4px 9px; bord
 .attach svg { width: 17px; height: 17px; display: block; }
 .attach:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-text); }
 .attach:disabled { opacity: 0.5; cursor: not-allowed; }
+.file-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.file-chips .file-chip { margin: 0; padding: 4px 6px 4px 4px; }
 .file-chip { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; padding: 4px 8px 4px 4px; border-radius: 8px; background: var(--sunken); margin: 0 0 8px; max-width: 100%; }
 .file-chip img { width: 38px; height: 38px; border-radius: 6px; object-fit: cover; display: block; }
 .file-chip button { border: 0; background: none; cursor: pointer; font-size: 18px; line-height: 1; color: var(--muted); padding: 0 2px; }

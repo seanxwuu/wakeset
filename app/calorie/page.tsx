@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRef, useState } from "react";
 import { api, useBoard } from "@/components/board";
-import { toPhoto, type Photo } from "@/components/photo";
+import { addPhotos, MOST_PHOTOS, type Photo } from "@/components/photo";
 import { Thinking } from "@/components/Rope";
 import { Formatted } from "@/components/spotter";
 import { ACTIVITY, calories, complete, eatenOn, grams, KCAL_PER_LB, lightestLb, plan, shiftDate, suggestedTarget, weekOf } from "@/lib/nutrition";
@@ -67,7 +67,7 @@ export default function Calorie() {
   const [date, setDate] = useState(localDate());
   const [editing, setEditing] = useState(false);
   const [said, setSaid] = useState("");
-  const [photo, setPhoto] = useState<Photo | null>(null);
+  const [photos, setPhotos] = useState<Photo[]>([]);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null);
   const [byHand, setByHand] = useState({ name: "", kcal: "" });
@@ -88,17 +88,17 @@ export default function Calorie() {
   const left = budget - calories(eaten);
 
   const ask = async () => {
-    if (busy || (!said.trim() && !photo)) return;
+    if (busy || (!said.trim() && !photos.length)) return;
     setBusy(true);
     setNote(null);
     try {
       await flush();
       const when = date === today ? "today" : `on ${date}`;
-      const content = `Log what I ate ${when}${said.trim() ? `: ${said.trim()}` : ". It is in the photo."}`;
-      const { reply, changed } = await api<{ reply: string; changed: boolean }>("POST", "chat", { history: [{ role: "user", content }], today, ...(photo ? { image: { type: photo.type, data: photo.data } } : {}) });
+      const content = `Log what I ate ${when}${said.trim() ? `: ${said.trim()}` : photos.length > 1 ? ". It is in the photos." : ". It is in the photo."}`;
+      const { reply, changed } = await api<{ reply: string; changed: boolean }>("POST", "chat", { history: [{ role: "user", content }], today, ...(photos.length ? { images: photos.map(({ type, data }) => ({ type, data })) } : {}) });
       if (changed) await reload();
       setNote({ text: reply, bad: !changed });
-      if (changed) { setSaid(""); setPhoto(null); }
+      if (changed) { setSaid(""); setPhotos([]); }
     } catch (e) {
       setNote({ text: (e as Error).message, bad: true });
     } finally {
@@ -195,22 +195,25 @@ export default function Calorie() {
         <div className="bar" aria-hidden><i className={left < 0 ? "over" : ""} style={{ width: `${Math.min(100, (calories(eaten) / Math.max(budget, 1)) * 100)}%` }} /></div>
 
         <form className="chat-box logbox" onSubmit={(e) => { e.preventDefault(); ask(); }}>
-          {photo && (
-            <div className="file-chip">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={photo.preview} alt="" />
-              Photo of food
-              <button type="button" aria-label="Remove photo" onClick={() => setPhoto(null)}>×</button>
+          {photos.length > 0 && (
+            <div className="file-chips">
+              {photos.map((photo, i) => (
+                <div className="file-chip" key={i}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={photo.preview} alt="" />
+                  <button type="button" aria-label={`Remove photo ${i + 1}`} onClick={() => setPhotos(photos.filter((_, j) => j !== i))}>×</button>
+                </div>
+              ))}
             </div>
           )}
           <div className="chat-row">
-            <button type="button" className="attach" aria-label="Take or choose a photo of your food" title="Take or choose a photo of your food" disabled={!me.spotter} onClick={() => picker.current?.click()}>
+            <button type="button" className="attach" aria-label="Take or choose photos of your food" title={`Take or choose up to ${MOST_PHOTOS} photos of your food`} disabled={!me.spotter} onClick={() => picker.current?.click()}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M4 8h3l2-3h6l2 3h3v11H4zM12 16a3 3 0 1 0 0-6 3 3 0 0 0 0 6" /></svg>
             </button>
-            <input ref={picker} type="file" accept="image/*" hidden onChange={async (e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) try { setPhoto(await toPhoto(f)); } catch (err) { setNote({ text: (err as Error).message, bad: true }); } }} />
-            <textarea rows={1} value={said} maxLength={2000} disabled={!me.spotter} placeholder={me.spotter ? "What did you eat? Type it, paste a list, or add a photo" : `Connect ${name} to log by typing or photo`} aria-label="What you ate"
+            <input ref={picker} type="file" accept="image/*" multiple hidden onChange={async (e) => { const added = await addPhotos(photos, e.target.files); e.target.value = ""; setPhotos(added.photos); setNote(added.note ? { text: added.note, bad: true } : null); }} />
+            <textarea rows={1} value={said} maxLength={2000} disabled={!me.spotter} placeholder={me.spotter ? "What did you eat? Type it, paste a list, or add photos" : `Connect ${name} to log by typing or photo`} aria-label="What you ate"
               onChange={(e) => setSaid(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); } }} />
-            <button className="btn primary" disabled={busy || !me.spotter || (!said.trim() && !photo)}>Log it</button>
+            <button className="btn primary" disabled={busy || !me.spotter || (!said.trim() && !photos.length)}>Log it</button>
           </div>
         </form>
         {busy && <p style={{ marginTop: 10 }}><Thinking>{name} is working out the calories…</Thinking></p>}
