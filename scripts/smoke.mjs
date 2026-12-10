@@ -15,7 +15,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wakeset-smoke-"));
 const GOOD_KEY = "sk-ant-smoke-test-key-0123456789abcdWXYZ";
 const OTHER_TOKEN = "odysseus-token-abcdef123456QRST";
 let sawNoThink = false;
-let slow = false;
+let slow = 0;
 let photosSeen = 0;
 let photoModel = "";
 let photoMaxTokens;
@@ -28,11 +28,16 @@ const fake = http.createServer((req, res) => {
   req.on("end", () => {
     const send = (status, body) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
     // A self-hosted, OpenAI-style model at /other/v1: lists one model, and calls set_routine the first time it is given tools.
+    const answer = () => {
     if (req.url.startsWith("/other/v1")) {
       if (bearer(req) !== OTHER_TOKEN) return send(401, { error: "bad token" });
       if (req.url.endsWith("/models")) return send(200, { data: [{ id: "odysseus-1" }] });
       const body = JSON.parse(raw || "{}");
-      if (slow) return void setTimeout(() => send(200, { choices: [{ message: { role: "assistant", content: "late" } }] }), 5000);
+      // Slow on request, like a small self-hosted model, so that jobs can be caught mid-flight.
+      if (slow && !req.waited) { req.waited = true; return void setTimeout(() => answer(), slow); }
+      // "echo:" messages get back the conversation the model was given, to show what a queued or steered message saw.
+      const spoken = (body.messages ?? []).filter((m) => m.role !== "system").map((m) => `${m.role}=${typeof m.content === "string" ? m.content : "[parts]"}`);
+      if (spoken.some((line) => line.startsWith("user=echo:"))) return send(200, { choices: [{ message: { role: "assistant", content: spoken.at(-1).startsWith("user=echo:") ? `SAW ${spoken.join(" | ")}` : "ok" } }] });
       const used = body.messages?.some((m) => m.role === "tool");
       // What the person said last, and whether a photo came with it.
       const last = body.messages?.filter((m) => m.role === "user").at(-1)?.content;
@@ -54,6 +59,8 @@ const fake = http.createServer((req, res) => {
       if (body.tools && !used) return call("set_routine", { routine: { name: "From Odysseus", days: [{ short: "Full", title: "Full body", time: "~20 min", focus: "", blocks: [{ title: "Main", how: "3 rounds.", superset: true, exercises: [{ name: "Push-ups", sets: "3 × 10" }] }] }] } });
       return send(200, { choices: [{ message: { role: "assistant", content: used ? "Done. I wrote a one-day routine." : "ok" } }] });
     }
+    };
+    if (req.url.startsWith("/other/v1")) return answer();
     const ok = [req.headers["x-api-key"], bearer(req)].includes(GOOD_KEY);
     send(ok ? 200 : 401, ok ? { id: "claude-opus-5-5", type: "model", display_name: "Claude", created_at: "2026-01-01T00:00:00Z" } : { type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } });
   });
@@ -234,12 +241,47 @@ try {
   check("it finishes with nobody asking after it", unseen?.status === "done" && unseen.changed === true && !unseen.seen);
   check("a page on screen marks the result as seen", (await phone.call("GET", "jobs?visible=1")).body.jobs.find((j) => j.id === begun.body.job.id)?.seen === true);
   check("another visitor sees none of those jobs", (await ben.call("GET", "jobs")).body.jobs.length === 0);
-  slow = true;
+  slow = 1500;
   const long = await phone.call("POST", "chat", { history: [{ role: "user", content: "Write me a routine" }], today });
   await phone.call("POST", "jobs/cancel", { id: long.body.job.id });
   await new Promise((r) => setTimeout(r, 400));
-  slow = false;
+  slow = 0;
   check("a job can be stopped", (await phone.call("GET", "jobs")).body.jobs.find((j) => j.id === long.body.job.id)?.error === "Stopped.");
+
+  {
+  // Follow-ups wait in line behind the message being answered, and see its answer.
+  const jobOf = async (id) => (await phone.call("GET", "jobs")).body.jobs.find((j) => j.id === id);
+  const until = async (id) => { for (let i = 0; i < 80; i++) { const j = await jobOf(id); if (j.status === "done" || j.status === "error") return j; await new Promise((r) => setTimeout(r, 100)); } return {}; };
+  slow = 900;
+  const one = await phone.call("POST", "chat", { history: [{ role: "user", content: "echo: one" }], today });
+  const two = await phone.call("POST", "chat", { history: [{ role: "user", content: "echo: one" }, { role: "user", content: "echo: two" }], today, after: one.body.job.id });
+  const three = await phone.call("POST", "chat", { history: [{ role: "user", content: "echo: one" }, { role: "user", content: "echo: two" }, { role: "user", content: "echo: three" }], today, after: two.body.job.id });
+  check("a follow-up sent while he is answering waits in line", one.body.job.status === "running" && two.body.job.status === "queued" && three.body.job.status === "queued");
+  const first = await until(one.body.job.id);
+  const second = await until(two.body.job.id);
+  const third = await until(three.body.job.id);
+  check("each follow-up is answered in turn, having seen the answers before it", second.status === "done" && second.reply === `SAW user=echo: one | assistant=${first.reply} | user=echo: two` && third.reply === `SAW user=echo: one | assistant=${first.reply} | user=echo: two | assistant=${second.reply} | user=echo: three`);
+  const four = await phone.call("POST", "chat", { history: [{ role: "user", content: "echo: four" }], today });
+  const five = await phone.call("POST", "chat", { history: [{ role: "user", content: "echo: four" }, { role: "user", content: "echo: five" }], today, after: four.body.job.id });
+  await phone.call("POST", "jobs/cancel", { id: four.body.job.id });
+  await new Promise((r) => setTimeout(r, 300));
+  check("stopping clears what was waiting behind it", (await jobOf(four.body.job.id)).error === "Stopped." && (await jobOf(five.body.job.id)).error === "Stopped.");
+  // Steering breaks off the answer in progress and sends the new message at once.
+  const six = await phone.call("POST", "chat", { history: [{ role: "user", content: "echo: six" }], today });
+  const queuedBehind = await phone.call("POST", "chat", { history: [{ role: "user", content: "echo: six" }, { role: "user", content: "echo: behind" }], today, after: six.body.job.id });
+  const seven = await phone.call("POST", "chat", { history: [{ role: "user", content: "echo: six" }, { role: "user", content: "echo: seven" }], today, steer: six.body.job.id });
+  const steered = await until(seven.body.job.id);
+  check("steering stops the answer in progress and what was waiting, and is answered now", seven.body.job.status === "running" && (await jobOf(six.body.job.id)).error === "Stopped." && (await jobOf(queuedBehind.body.job.id)).error === "Stopped." && steered.reply === "SAW user=echo: six | user=echo: seven");
+  slow = 0;
+  // Food logs line up too, each on its own.
+  slow = 600;
+  const meal1 = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today: two eggs and toast" }], today, kind: "food" });
+  const meal2 = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today: two eggs and toast" }], today, kind: "food", after: meal1.body.job.id });
+  const mealsBefore = (await fresh()).food.length;
+  await until(meal2.body.job.id);
+  slow = 0;
+  check("a second food log waits for the first and both are logged", meal2.body.job.status === "queued" && (await fresh()).food.length === mealsBefore + 2);
+  }
 
   // Notifications.
   const keyInfo = await phone.call("GET", "push");

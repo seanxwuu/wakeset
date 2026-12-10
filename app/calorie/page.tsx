@@ -71,7 +71,7 @@ export default function Calorie() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [local, setNote] = useState<{ text: string; bad?: boolean } | null>(null);
   // Working out the calories happens in the background, so it carries on if this page is left.
-  const busy = Boolean(food.pending);
+  const busy = food.pending.length > 0;
   const note = local ?? food.note ?? null;
   const [byHand, setByHand] = useState({ name: "", kcal: "" });
   const [targetDraft, setTargetDraft] = useState<string | null>(null);
@@ -91,7 +91,7 @@ export default function Calorie() {
   const left = budget - calories(eaten);
 
   const ask = async () => {
-    if (busy || (!said.trim() && !photos.length)) return;
+    if (!said.trim() && !photos.length) return;
     setNote(null);
     const when = date === today ? "today" : `on ${date}`;
     const content = `Log what I ate ${when}${said.trim() ? `: ${said.trim()}` : photos.length > 1 ? ". It is in the photos." : ". It is in the photo."}`;
@@ -206,11 +206,11 @@ export default function Calorie() {
             <input ref={picker} type="file" accept="image/*" multiple hidden onChange={async (e) => { const added = await addPhotos(photos, e.target.files); e.target.value = ""; setPhotos(added.photos); setNote(added.note ? { text: added.note, bad: true } : null); }} />
             <textarea rows={1} value={said} maxLength={2000} disabled={!me.spotter} placeholder={me.spotter ? "What did you eat?" : `Connect ${name} to log this way`} aria-label="What you ate"
               onChange={(e) => setSaid(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); } }} />
-            <button className="btn primary" disabled={busy || !me.spotter || (!said.trim() && !photos.length)}>Log it</button>
+            <button className="btn primary" disabled={!me.spotter || (!said.trim() && !photos.length)}>Log it</button>
           </div>
         </form>
         {me.spotter && !busy && !note && <p className="quiet small" style={{ marginTop: 8 }}>Type it, paste a list, or add up to {MOST_PHOTOS} photos. {name} works out the calories.</p>}
-        {busy && <p style={{ marginTop: 10 }}><Thinking>{name} is working out the calories…</Thinking></p>}
+        {busy && <p style={{ marginTop: 10 }}><Thinking>{name} is working out the calories…{food.pending.length > 1 ? ` (${food.pending.length - 1} more waiting)` : ""}</Thinking></p>}
         {busy && <NotifyPrompt />}
         {note && <div className={note.bad ? "problem" : "note"} style={{ marginTop: 10 }}><Formatted text={note.text} /></div>}
         {!me.spotter && <p className="quiet small" style={{ marginTop: 8 }}><Link href="/spotter">Connect {name}</Link> and he works out the calories from what you type or photograph. Until then, add food by hand below.</p>}

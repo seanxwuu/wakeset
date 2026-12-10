@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import * as auth from "@/lib/auth";
 import { chat, connectKey, connection, disconnectKey, setModels, spotterError } from "@/lib/spotter";
-import { cancelJob, listJobs, startJob } from "@/lib/jobs";
+import { cancelJob, listJobs, startJob, type Job } from "@/lib/jobs";
 import * as push from "@/lib/push";
 import { Conflict, getState, putState } from "@/lib/state";
 import { ZodError } from "zod";
@@ -45,6 +45,15 @@ function overLimit(key: string, limit: number, windowMs = 60_000) {
 function describeSpotter(owner: string) {
   const key = connection(owner);
   return { spotter: key.source !== null, key, model: key.model };
+}
+
+// What was said in the conversation each recent job answered, so that a follow-up waiting behind it can be given the
+// whole exchange. Kept in memory only: a restart drops the line anyway.
+type Said = { role: "user" | "assistant"; content: string };
+const conversations = ((globalThis as { __wakesetSaid?: Map<string, Said[]> }).__wakesetSaid ??= new Map());
+function remember(id: string, history: Said[]) {
+  conversations.set(id, history.map(({ role, content }) => ({ role, content })));
+  for (const key of conversations.keys()) { if (conversations.size <= 300) break; conversations.delete(key); }
 }
 
 class Refused extends Error {
@@ -100,21 +109,37 @@ async function handle(request: Request, path: string[], me: auth.Identity, addre
       if (overLimit(`chat:${address}`, 30, 60 * 60_000)) throw new Refused(`Too many messages to ${ASSISTANT} from this network. Try again in an hour.`, 429);
       const sent = await body(MAX_CHAT_BODY);
       const kind = sent.kind === "food" ? "food" : "chat";
-      let work;
+      const extra = { today: sent.today, image: sent.image, images: sent.images };
+      // "steer" names the job to break off: it and anything lined up behind it stop, and this message is answered now.
+      const steered = typeof sent.steer === "string" && sent.steer ? sent.steer : "";
+      if (steered) cancelJob(me.id, steered);
+      // A follow-up sent while an earlier message is still being answered waits for it. The page could not know that
+      // answer yet, so the conversation it is given is the earlier one's, then that answer, then the new message.
+      const make = (job: Job, previous?: Job) => {
+        let history = sent.history as unknown;
+        // Steering replaces the answer in progress: the new message follows what was asked, with no answer in between.
+        const basis = previous ?? (steered ? ({ id: steered, status: "error" } as Job) : undefined);
+        const before = kind === "chat" && basis ? conversations.get(basis.id) : undefined;
+        if (before && Array.isArray(history) && history.length) history = [...before, ...(basis!.status === "done" && basis!.reply ? [{ role: "assistant", content: basis!.reply.slice(0, 4000) }] : []), history.at(-1)].slice(-30);
+        const work = chat(me.id, history, extra);
+        if (Array.isArray(history)) remember(job.id, history as Said[]);
+        return work;
+      };
+      let job: Job;
       try {
-        work = chat(me.id, sent.history, { today: sent.today, image: sent.image, images: sent.images });
+        job = startJob(me.id, kind, make, spotterError, notifyWhenUnseen, !steered && typeof sent.after === "string" ? sent.after : undefined);
       } catch (error) {
-        throw new Refused(spotterError(error), error instanceof Error && !(error instanceof ZodError) ? 400 : 422);
+        throw new Refused(spotterError(error), error instanceof ZodError ? 422 : 400);
       }
-      const job = startJob(me.id, kind, work, spotterError, (done) => {
+      return { body: { job } };
+      function notifyWhenUnseen(done: Job) {
         // Nobody had the site on screen when it finished: tell their phone.
         if (done.seen) return;
         const words = (done.reply ?? done.error ?? "").replace(/\*\*/g, "").replace(/\s+/g, " ").slice(0, 160);
         void push.notify(me.id, done.status === "error"
           ? { title: `${ASSISTANT} hit a problem`, body: words, url: kind === "food" ? "/calorie" : "/spotter", tag: done.id }
           : { title: kind === "food" ? (done.changed ? "Food logged" : `${ASSISTANT} could not log that`) : `${ASSISTANT} replied`, body: words, url: kind === "food" ? "/calorie" : "/spotter", tag: done.id });
-      });
-      return { body: { job } };
+      }
     }
     // How background work is going. `visible=1` means a page is on screen to show the result.
     case "GET jobs":

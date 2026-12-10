@@ -14,11 +14,24 @@ import { localDate } from "@/lib/types";
 //
 // Every message is worked on by the server in the background. This page only
 // remembers which jobs it is waiting for and asks after them, so the answer
-// arrives whether the person stays, moves to another page, or comes back later.
-type Turn = { role: "user" | "assistant"; content: string; /** How many photos went with this message. The photos themselves are not kept. */ photos?: number; photo?: boolean };
-export type Chat = { id: string; title: string; turns: Turn[]; updatedAt: string; /** The job answering the last message. */ pending?: string; /** Why the last message was not answered. */ failed?: string };
-type Job = { id: string; kind: "chat" | "food"; status: "running" | "done" | "error"; reply?: string; changed?: boolean; error?: string };
-type FoodLog = { /** The job working out the calories, while there is one. */ pending?: string; /** What came back last. */ note?: { text: string; bad?: boolean } };
+// arrives whether the person stays, moves to another page, or comes back
+// later. A message sent while one is still being answered waits in line
+// behind it; "steer" breaks the current answer off and sends the new message now.
+type Turn = {
+  role: "user" | "assistant";
+  content: string;
+  /** How many photos went with this message. The photos themselves are not kept. */
+  photos?: number;
+  photo?: boolean;
+  /** For a message that has not been answered yet: this page's own name for it, and the job answering it. */
+  key?: string;
+  job?: string;
+  /** Why this message was never answered: stopped, or steered past. */
+  dropped?: string;
+};
+export type Chat = { id: string; title: string; turns: Turn[]; updatedAt: string; /** An earlier version kept one waiting job here. */ pending?: string; /** Why the last message was not answered. */ failed?: string };
+type Job = { id: string; kind: "chat" | "food"; status: "queued" | "running" | "done" | "error"; reply?: string; changed?: boolean; error?: string };
+type FoodLog = { /** The jobs working out calories, oldest first. */ pending: string[]; /** What came back last. */ note?: { text: string; bad?: boolean } };
 type Spotter = {
   /** The open conversation's messages. Empty for a new chat. */
   turns: Turn[];
@@ -31,8 +44,10 @@ type Spotter = {
   error: string;
   open: boolean;
   setOpen: (open: boolean) => void;
-  /** Sends a message. It is answered in the background; the reply appears in its conversation when it is ready. */
+  /** Sends a message. If one is still being answered, this one waits in line behind it. */
   send: (text: string, photos?: Photo[]) => Promise<void>;
+  /** Breaks off the answer in progress, and anything waiting behind it, and sends this message now. */
+  steer: (text: string, photos?: Photo[]) => Promise<void>;
   stop: () => void;
   newChat: () => void;
   openChat: (id: string) => void;
@@ -50,16 +65,18 @@ const MOST = 30;
 const Ctx = createContext<Spotter | null>(null);
 export const useSpotter = () => useContext(Ctx)!;
 const newId = () => Math.random().toString(36).slice(2, 10);
+/** The jobs a conversation is waiting on, in the order they were sent. */
+const jobsOf = (chat?: Chat) => (chat?.turns ?? []).flatMap((t) => (t.job ? [t.job] : []));
 
 export function SpotterProvider({ children }: { children: ReactNode }) {
   const { flush, reload, toast, me } = useBoard();
   const [chats, setChats] = useState<Chat[]>([]);
   const [chatId, setChatId] = useState<string | null>(null);
-  const [sendError, setSendError] = useState("");
-  const [food, setFoodState] = useState<FoodLog>({});
+  const [food, setFoodState] = useState<FoodLog>({ pending: [] });
   const [open, setOpenState] = useState(false);
-  const latest = useRef<{ chats: Chat[]; chatId: string | null; food: FoodLog }>({ chats: [], chatId: null, food: {} });
-  const sending = useRef(false);
+  const latest = useRef<{ chats: Chat[]; chatId: string | null; food: FoodLog }>({ chats: [], chatId: null, food: { pending: [] } });
+  /** Messages are handed to the server one at a time, so each knows the job it follows. */
+  const line = useRef<Promise<unknown>>(Promise.resolve());
   const name = me?.assistant ?? "Spotter";
 
   const keep = (next: Chat[], id: string | null) => {
@@ -71,21 +88,28 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
   const setFood = (next: FoodLog) => {
     latest.current = { ...latest.current, food: next };
     setFoodState(next);
-    try { if (next.pending) localStorage.setItem(KEEP_FOOD, next.pending); else localStorage.removeItem(KEEP_FOOD); } catch { /* not remembered across a reload */ }
+    try { if (next.pending.length) localStorage.setItem(KEEP_FOOD, JSON.stringify(next.pending)); else localStorage.removeItem(KEEP_FOOD); } catch { /* not remembered across a reload */ }
   };
 
   useEffect(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(KEEP) ?? "null") as { chats: Chat[]; chatId: string | null } | null;
-      if (saved?.chats) keep(saved.chats, saved.chatId);
-      else {
-        // The single conversation an earlier version kept.
+      if (saved?.chats) {
+        // An earlier version kept one waiting job on the conversation; it belongs to the last message sent.
+        const moved = saved.chats.map((c) => {
+          if (!c.pending) return c;
+          const at = c.turns.findLastIndex((t) => t.role === "user");
+          return { ...c, pending: undefined, turns: c.turns.map((t, i) => (i === at ? { ...t, key: newId(), job: c.pending } : t)) };
+        });
+        keep(moved, saved.chatId);
+      } else {
+        // The single conversation the first version kept.
         const old = JSON.parse(localStorage.getItem(OLD_KEEP) ?? "[]") as Turn[];
         if (old.length) { const id = newId(); keep([{ id, title: old[0].content.slice(0, 80), turns: old, updatedAt: new Date().toISOString() }], id); }
         localStorage.removeItem(OLD_KEEP);
       }
-      const waiting = localStorage.getItem(KEEP_FOOD);
-      if (waiting) setFood({ pending: waiting });
+      const waitingFood = localStorage.getItem(KEEP_FOOD);
+      if (waitingFood) setFood({ pending: waitingFood.startsWith("[") ? JSON.parse(waitingFood) : [waitingFood] });
       // Only a wide screen has room to keep the panel docked; on a phone it would cover the page on every visit.
       setOpenState(localStorage.getItem(KEEP_OPEN) === "1" && window.innerWidth >= 1180);
     } catch { /* start fresh */ }
@@ -98,47 +122,59 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const patch = (id: string, change: (chat: Chat) => Chat) => keep(latest.current.chats.map((c) => (c.id === id ? change(c) : c)), latest.current.chatId);
+  const said = (turns: Turn[]) => turns.filter((t) => !t.dropped).slice(-30).map(({ role, content }) => ({ role, content }));
 
-  /** Hands a message to the server, which answers it in the background. Returns the job to ask after. */
-  const start = async (kind: Job["kind"], history: Turn[], photos: Photo[]) => {
-    // Save anything still pending first, so he reads the routine as it is on screen.
-    await flush();
-    const { job } = await api<{ job: Job }>("POST", "chat", { kind, history: history.slice(-30).map(({ role, content }) => ({ role, content })), today: localDate(), ...(photos.length ? { images: photos.map(({ type, data }) => ({ type, data })) } : {}) });
-    return job.id;
-  };
-
-  const send = useCallback(async (text: string, photos: Photo[] = []) => {
+  /** Puts a message into the open conversation and hands it to the server, either behind what is being answered or in place of it. */
+  const say = (text: string, photos: Photo[], how: "queue" | "steer") => {
     const content = text.trim() || (photos.length ? (photos.length > 1 ? "Here are photos of what I ate. Log it." : "Here is a photo of what I ate. Log it.") : "");
+    if (!content) return Promise.resolve();
+    const key = newId();
+    const turn: Turn = { role: "user", content, key, ...(photos.length ? { photos: photos.length } : {}) };
     const { chats: all, chatId: at } = latest.current;
     const current = all.find((c) => c.id === at);
-    if (!content || sending.current || current?.pending) return;
-    sending.current = true;
-    setSendError("");
-    const turn: Turn = { role: "user", content, ...(photos.length ? { photos: photos.length } : {}) };
     const now = new Date().toISOString();
     const id = current?.id ?? newId();
     // The message shows at once; the conversation is created on its first message.
     if (current) keep(all.map((c) => (c.id === id ? { ...c, turns: [...c.turns, turn], updatedAt: now, failed: undefined } : c)), id);
     else keep([{ id, title: content.slice(0, 80), turns: [turn], updatedAt: now }, ...all].slice(0, MOST), id);
-    try {
-      const job = await start("chat", [...(current?.turns ?? []), turn], photos);
-      patch(id, (c) => ({ ...c, pending: job }));
-    } catch (e) {
-      patch(id, (c) => ({ ...c, failed: (e as Error).message }));
-    } finally {
-      sending.current = false;
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [flush]);
+
+    const hand = async () => {
+      const chat = latest.current.chats.find((c) => c.id === id);
+      if (!chat?.turns.some((t) => t.key === key)) return; // the conversation was deleted meanwhile
+      const ahead = jobsOf(chat);
+      const upTo = chat.turns.slice(0, chat.turns.findIndex((t) => t.key === key) + 1);
+      // Steering: what was waiting is set aside, and the server breaks off the answer in progress.
+      if (how === "steer" && ahead.length) patch(id, (c) => ({ ...c, turns: c.turns.map((t) => (t.job ? { ...t, job: undefined, dropped: "steered" } : t)) }));
+      try {
+        // Save anything still pending first, so he reads the routine as it is on screen.
+        await flush();
+        const { job } = await api<{ job: Job }>("POST", "chat", {
+          kind: "chat", history: said(upTo), today: localDate(),
+          ...(ahead.length ? (how === "steer" ? { steer: ahead[0] } : { after: ahead.at(-1) }) : {}),
+          ...(photos.length ? { images: photos.map(({ type, data }) => ({ type, data })) } : {}),
+        });
+        patch(id, (c) => ({ ...c, turns: c.turns.map((t) => (t.key === key ? { ...t, job: job.id } : t)) }));
+      } catch (e) {
+        patch(id, (c) => ({ ...c, failed: (e as Error).message, turns: c.turns.map((t) => (t.key === key ? { ...t, dropped: "not sent" } : t)) }));
+      }
+    };
+    return (line.current = line.current.then(hand, hand));
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const send = useCallback((text: string, photos: Photo[] = []) => say(text, photos, "queue") as Promise<void>, [flush]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const steer = useCallback((text: string, photos: Photo[] = []) => say(text, photos, "steer") as Promise<void>, [flush]);
 
   const logFood = useCallback(async (content: string, photos: Photo[]) => {
-    if (latest.current.food.pending) return false;
-    setFood({});
+    const waitingNow = latest.current.food.pending;
+    setFood({ pending: waitingNow });
     try {
-      setFood({ pending: await start("food", [{ role: "user", content }], photos) });
+      await flush();
+      const { job } = await api<{ job: Job }>("POST", "chat", { kind: "food", history: [{ role: "user", content }], today: localDate(), ...(waitingNow.length ? { after: waitingNow.at(-1) } : {}), ...(photos.length ? { images: photos.map(({ type, data }) => ({ type, data })) } : {}) });
+      setFood({ pending: [...latest.current.food.pending, job.id] });
       return true;
     } catch (e) {
-      setFood({ note: { text: (e as Error).message, bad: true } });
+      setFood({ pending: latest.current.food.pending, note: { text: (e as Error).message, bad: true } });
       return false;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -146,7 +182,7 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
 
   // While anything is being worked on, ask the server how it is going. A page that is not on screen says so,
   // so that the server knows to send a notification instead.
-  const waiting = [...chats.map((c) => c.pending), food.pending].filter(Boolean).join(",");
+  const waiting = [...chats.flatMap(jobsOf), ...food.pending].join(",");
   useEffect(() => {
     if (!waiting) return;
     let stopped = false;
@@ -161,22 +197,30 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
         const job = jobs.find((j) => j.id === id);
         // A job the server no longer has was cleared away with the person's data.
         if (!job) return { id, kind: "chat", status: "error", error: "That request was lost. Send it again." };
-        return job.status === "running" ? null : job;
+        return job.status === "done" || job.status === "error" ? job : null;
       };
       for (const chat of latest.current.chats) {
-        const job = chat.pending ? settle(chat.pending) : null;
+        for (const id of jobsOf(chat)) {
+          const job = settle(id);
+          if (!job) continue;
+          changed ||= Boolean(job.changed);
+          patch(chat.id, (c) => {
+            const at = c.turns.findIndex((t) => t.job === id);
+            if (at < 0) return c;
+            const turns = c.turns.map((t) => (t.job === id ? { ...t, job: undefined, ...(job.status === "error" ? { dropped: job.error === "Stopped." ? "stopped" : "not answered" } : {}) } : t));
+            // The answer goes straight after the message it answers, ahead of any follow-ups still waiting.
+            if (job.status === "done") turns.splice(at + 1, 0, { role: "assistant", content: job.reply ?? "" });
+            return { ...c, turns, updatedAt: new Date().toISOString(), failed: job.status === "error" && job.error !== "Stopped." ? job.error : c.failed };
+          });
+          if (job.status === "done") toast(job.changed ? "Routine updated" : `${name} replied`);
+        }
+      }
+      for (const id of latest.current.food.pending) {
+        const job = settle(id);
         if (!job) continue;
         changed ||= Boolean(job.changed);
-        patch(chat.id, (c) => job.status === "done"
-          ? { ...c, pending: undefined, turns: [...c.turns, { role: "assistant", content: job.reply ?? "" }], updatedAt: new Date().toISOString() }
-          : { ...c, pending: undefined, failed: job.error === "Stopped." ? undefined : job.error });
-        if (job.status === "done") toast(job.changed ? "Routine updated" : `${name} replied`);
-      }
-      const foodJob = latest.current.food.pending ? settle(latest.current.food.pending) : null;
-      if (foodJob) {
-        changed ||= Boolean(foodJob.changed);
-        setFood({ note: foodJob.status === "done" ? { text: foodJob.reply ?? "", bad: !foodJob.changed } : { text: foodJob.error ?? "Something went wrong.", bad: true } });
-        if (foodJob.status === "done" && foodJob.changed) toast("Food logged");
+        setFood({ pending: latest.current.food.pending.filter((x) => x !== id), note: job.status === "done" ? { text: job.reply ?? "", bad: !job.changed } : { text: job.error ?? "Something went wrong.", bad: true } });
+        if (job.status === "done" && job.changed) toast("Food logged");
       }
       if (changed) await reload();
     };
@@ -192,20 +236,22 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
   const current = chats.find((c) => c.id === chatId);
   const stop = useCallback(() => {
     const chat = latest.current.chats.find((c) => c.id === latest.current.chatId);
-    if (!chat?.pending) return;
-    api("POST", "jobs/cancel", { id: chat.pending }).catch(() => {});
-    patch(chat.id, (c) => ({ ...c, pending: undefined }));
+    const ahead = jobsOf(chat);
+    if (!chat || !ahead.length) return;
+    // Stopping the first stops everything waiting behind it too.
+    api("POST", "jobs/cancel", { id: ahead[0] }).catch(() => {});
+    patch(chat.id, (c) => ({ ...c, turns: c.turns.map((t) => (t.job ? { ...t, job: undefined, dropped: "stopped" } : t)) }));
     // He may already have changed the routine before being stopped.
     reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload]);
-  const newChat = useCallback(() => { keep(latest.current.chats, null); setSendError(""); }, []);
-  const openChat = useCallback((id: string) => { keep(latest.current.chats, id); setSendError(""); }, []);
+  const newChat = useCallback(() => keep(latest.current.chats, null), []);
+  const openChat = useCallback((id: string) => keep(latest.current.chats, id), []);
   const forget = useCallback((id: string) => keep(latest.current.chats.filter((c) => c.id !== id), latest.current.chatId === id ? null : latest.current.chatId), []);
-  const clearFoodNote = useCallback(() => { if (!latest.current.food.pending) setFood({}); }, []);
+  const clearFoodNote = useCallback(() => setFood({ pending: latest.current.food.pending }), []);
 
   return (
-    <Ctx.Provider value={{ turns: current?.turns ?? [], chats, chatId, busy: Boolean(current?.pending), working: Boolean(waiting), error: current?.failed ?? sendError, open, setOpen, send, stop, newChat, openChat, forget, food, logFood, clearFoodNote }}>
+    <Ctx.Provider value={{ turns: current?.turns ?? [], chats, chatId, busy: jobsOf(current).length > 0, working: Boolean(waiting), error: current?.failed ?? "", open, setOpen, send, steer, stop, newChat, openChat, forget, food, logFood, clearFoodNote }}>
       {children}
     </Ctx.Provider>
   );
@@ -246,7 +292,7 @@ export function Formatted({ text }: { text: string }) {
 /** The conversation: what has been said, then the box to write in. */
 export function SpotterChat() {
   const { me, state } = useBoard();
-  const { turns, busy, error, send, stop } = useSpotter();
+  const { turns, busy, error, send, steer, stop } = useSpotter();
   const [draft, setDraft] = useState("");
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [attachError, setAttachError] = useState("");
@@ -261,7 +307,9 @@ export function SpotterChat() {
   const starters = state.routine
     ? ["Make today's session 10 minutes shorter", "My arms are very sore. Ease off the upper days", "Write next week: a bit heavier, a few different moves", "I had 2 eggs, toast with butter and a latte. Log it", "What should I eat today to stay on plan?"]
     : ["4 days a week, dumbbells only, 30 minutes, lose fat and keep muscle", "3 days at the gym, build strength, about an hour", "No equipment, 20 minutes, 5 days a week"];
-  const submit = () => { if (busy) return; send(draft, photos); setDraft(""); setPhotos([]); };
+  // While he is answering, sending puts the message in line behind it; steering sends it now instead.
+  const submit = (now = false) => { if (!draft.trim() && !photos.length) return; (now ? steer : send)(draft, photos); setDraft(""); setPhotos([]); };
+  const first = turns.findIndex((t) => t.job);
   const attach = async (files: FileList | null) => {
     const added = await addPhotos(photos, files);
     setPhotos(added.photos);
@@ -277,8 +325,18 @@ export function SpotterChat() {
             <div className="chips">{starters.map((s) => <button key={s} className="chip" onClick={() => send(s)}>{s}</button>)}</div>
           </div>
         )}
-        {turns.map((t, i) => <div key={i} className={`bubble ${t.role}`}>{t.role === "assistant" ? <Formatted text={t.content} /> : t.content}{(t.photos || t.photo) && <span className="photo-note">{(t.photos ?? 1) > 1 ? `${t.photos} photos` : "Photo"} attached (not kept)</span>}</div>)}
-        {busy && <div className="bubble assistant thinking"><Thinking>{name} is working on it…</Thinking></div>}
+        {turns.map((t, i) => (
+          <Fragment key={t.key ?? i}>
+            <div className={`bubble ${t.role}${t.job && i !== first ? " queued" : ""}${t.dropped ? " dropped" : ""}`}>
+              {t.role === "assistant" ? <Formatted text={t.content} /> : t.content}
+              {(t.photos || t.photo) && <span className="photo-note">{(t.photos ?? 1) > 1 ? `${t.photos} photos` : "Photo"} attached (not kept)</span>}
+              {t.job && i !== first && <span className="photo-note">Waiting its turn</span>}
+              {t.dropped && <span className="photo-note">{t.dropped === "steered" ? "Set aside when you steered" : t.dropped === "stopped" ? "Stopped" : t.dropped === "not sent" ? "Not sent" : "Not answered"}</span>}
+            </div>
+            {/* He is working on the first message still waiting; the rest are in line behind it. */}
+            {i === first && <div className="bubble assistant thinking"><Thinking>{name} is working on it…</Thinking></div>}
+          </Fragment>
+        ))}
         {busy && <NotifyPrompt />}
         {error && <p className="problem" role="alert">{error}</p>}
       </div>
@@ -300,11 +358,18 @@ export function SpotterChat() {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden><path d="M12 5v14M5 12h14" /></svg>
           </button>
           <input ref={picker} type="file" accept="image/*" multiple hidden onChange={async (e) => { await attach(e.target.files); e.target.value = ""; }} />
-          <textarea rows={1} value={draft} maxLength={4000} placeholder={state.routine ? "Change the week, or say what you ate…" : "How many days, what equipment, how long?"} aria-label={`Message ${name}`}
+          <textarea rows={1} value={draft} maxLength={4000} placeholder={busy ? "Add a follow-up…" : state.routine ? "Change the week, or say what you ate…" : "How many days, what equipment, how long?"} aria-label={`Message ${name}`}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); } }} />
-          {busy ? <button type="button" className="btn" onClick={stop}>Stop</button> : <button className="btn primary" disabled={!draft.trim() && !photos.length}>Send</button>}
+          <button className="btn primary" disabled={!draft.trim() && !photos.length}>{busy ? "Queue" : "Send"}</button>
         </div>
+        {busy && (
+          <div className="steer-row">
+            <span className="quiet small">Queue sends it when he finishes.</span>
+            <button type="button" className="btn sm" disabled={!draft.trim() && !photos.length} onClick={() => submit(true)} title="Break off the current answer and send this now">Steer now</button>
+            <button type="button" className="btn sm" onClick={stop}>Stop</button>
+          </div>
+        )}
       </form>
     </>
   );
