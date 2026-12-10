@@ -353,6 +353,10 @@ nav.days button .k.on { color: var(--accent-text); }
 .food .kc::after { content: " kcal"; font-size: 13px; color: var(--muted); }
 .food.add { grid-template-columns: minmax(0, 1fr) 90px auto; padding-top: 12px; }
 
+.daynav { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
+.daynav h2 { flex: 1; min-width: 0; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.daynav .icon { font-size: 20px; line-height: 1; }
+
 /* Starting a week */
 .choice { display: flex; gap: 10px; align-items: flex-start; padding: 11px 12px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; background: var(--surface); }
 .choice.on { border-color: var(--accent); background: var(--accent-soft); }
@@ -391,6 +395,19 @@ nav.days button .k.on { color: var(--accent-text); }
   .stat b { font-size: 26px; }
   .weekbars .k { display: none; }
   .weekbars { gap: 4px; }
+  .weekbars button { padding: 6px 2px 6px; }
+  .weekbars .col { max-width: 26px; height: 56px; }
+  .weekbars .d { font-size: 12px; }
+  .weekbars .n { font-size: 12.5px; letter-spacing: -0.02em; max-width: 100%; overflow: hidden; }
+  .daynav h2 { font-size: 20px; }
+  .card { padding: 14px; }
+  .today b { font-size: 21px; }
+  .food > div b { overflow-wrap: anywhere; }
+  .logbox textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* On a phone the corner button is a round icon, so it covers as little of the page as it can. */
+  .spotter-fab { right: 14px; bottom: 14px; width: 52px; height: 52px; min-height: 0; padding: 0; justify-content: center; font-size: 0; gap: 0; }
+  .spotter-fab svg { width: 22px; height: 22px; }
+  .main { padding-bottom: 96px; }
   .lb { grid-column: 2; }
   .grid3 { grid-template-columns: 1fr 1fr; }
   .grid3 > :first-child { grid-column: 1 / -1; }

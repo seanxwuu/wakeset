@@ -10,7 +10,7 @@ import { ACTIVITY, calories, complete, eatenOn, grams, KCAL_PER_LB, lightestLb, 
 import { localDate, uid, type Profile } from "@/lib/types";
 
 const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
-const dayName = (date: string, long = false) => { const [y, m, d] = date.split("-").map(Number); return new Date(y, m - 1, d).toLocaleDateString(undefined, long ? { weekday: "long", month: "short", day: "numeric" } : { weekday: "short" }); };
+const dayName = (date: string, long = false) => { const [y, m, d] = date.split("-").map(Number); return new Date(y, m - 1, d).toLocaleDateString(undefined, long ? { weekday: "short", month: "short", day: "numeric" } : { weekday: "short" }); };
 /** A number from a text box, or null when it is empty or not a number. */
 const num = (v: string) => (v.trim() === "" || Number.isNaN(Number(v)) ? null : Number(v));
 
@@ -154,12 +154,12 @@ export default function Calorie() {
 
       <div className="card">
         <div className="card-head">
-          <div className="row">
+          <div className="daynav">
             <button className="icon" aria-label="Previous week" onClick={() => setDate(shiftDate(date, -7))}>‹</button>
             <h2>{dayName(date, true)}{date === today ? " · today" : ""}</h2>
             <button className="icon" aria-label="Next week" disabled={shiftDate(week[0], 7) > today} onClick={() => setDate(shiftDate(date, 7))}>›</button>
+            {date !== today && <button className="btn sm" onClick={() => setDate(today)}>Today</button>}
           </div>
-          {date !== today && <button className="btn sm" onClick={() => setDate(today)}>Today</button>}
         </div>
 
         <div className="weekbars" role="tablist" aria-label="Days of the week">
@@ -204,11 +204,12 @@ export default function Calorie() {
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M4 8h3l2-3h6l2 3h3v11H4zM12 16a3 3 0 1 0 0-6 3 3 0 0 0 0 6" /></svg>
             </button>
             <input ref={picker} type="file" accept="image/*" multiple hidden onChange={async (e) => { const added = await addPhotos(photos, e.target.files); e.target.value = ""; setPhotos(added.photos); setNote(added.note ? { text: added.note, bad: true } : null); }} />
-            <textarea rows={1} value={said} maxLength={2000} disabled={!me.spotter} placeholder={me.spotter ? "What did you eat? Type it, paste a list, or add photos" : `Connect ${name} to log by typing or photo`} aria-label="What you ate"
+            <textarea rows={1} value={said} maxLength={2000} disabled={!me.spotter} placeholder={me.spotter ? "What did you eat?" : `Connect ${name} to log this way`} aria-label="What you ate"
               onChange={(e) => setSaid(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); } }} />
             <button className="btn primary" disabled={busy || !me.spotter || (!said.trim() && !photos.length)}>Log it</button>
           </div>
         </form>
+        {me.spotter && !busy && !note && <p className="quiet small" style={{ marginTop: 8 }}>Type it, paste a list, or add up to {MOST_PHOTOS} photos. {name} works out the calories.</p>}
         {busy && <p style={{ marginTop: 10 }}><Thinking>{name} is working out the calories…</Thinking></p>}
         {busy && <NotifyPrompt />}
         {note && <div className={note.bad ? "problem" : "note"} style={{ marginTop: 10 }}><Formatted text={note.text} /></div>}
