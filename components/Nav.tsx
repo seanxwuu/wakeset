@@ -4,6 +4,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useBoard } from "./board";
+import { Thinking } from "./Rope";
+import { useSpotter } from "./spotter";
 
 const ICONS: Record<string, string> = {
   week: "M5 6h14v14H5zM5 10h14M9 4v4M15 4v4M9 15l2 2 4-4",
@@ -23,6 +25,7 @@ export function Logo({ className = "" }: { className?: string }) {
 export function Nav() {
   const path = usePathname();
   const { me, problem } = useBoard();
+  const { working } = useSpotter();
   const [open, setOpen] = useState(false);
   useEffect(() => { setOpen(false); }, [path]);
   useEffect(() => {
@@ -49,7 +52,7 @@ export function Nav() {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden><path d={open ? "M6 6l12 12M18 6L6 18" : "M4 7h16M4 12h16M4 17h16"} /></svg>
         </button>
         <Link href="/" className="topbar-brand"><Logo />wakeset</Link>
-        {here && <span className="topbar-page">{here}</span>}
+        {working ? <span className="topbar-page working"><Thinking>{assistant} is working</Thinking></span> : here && <span className="topbar-page">{here}</span>}
       </header>
       {open && <div className="scrim" onClick={() => setOpen(false)} aria-hidden />}
       <nav id="sections" className={`side ${open ? "open" : ""}`} aria-label="Sections">
@@ -60,6 +63,7 @@ export function Nav() {
             {n.label}
           </Link>
         ))}
+        {working && <div className="side-working"><Thinking>{assistant} is working…</Thinking></div>}
         {problem && <div className="side-note" role="alert">Not saved: {problem}</div>}
         {me && (
           <div className="side-foot">

@@ -15,6 +15,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wakeset-smoke-"));
 const GOOD_KEY = "sk-ant-smoke-test-key-0123456789abcdWXYZ";
 const OTHER_TOKEN = "odysseus-token-abcdef123456QRST";
 let sawNoThink = false;
+let slow = false;
 let photosSeen = 0;
 let photoModel = "";
 let photoMaxTokens;
@@ -31,6 +32,7 @@ const fake = http.createServer((req, res) => {
       if (bearer(req) !== OTHER_TOKEN) return send(401, { error: "bad token" });
       if (req.url.endsWith("/models")) return send(200, { data: [{ id: "odysseus-1" }] });
       const body = JSON.parse(raw || "{}");
+      if (slow) return void setTimeout(() => send(200, { choices: [{ message: { role: "assistant", content: "late" } }] }), 5000);
       const used = body.messages?.some((m) => m.role === "tool");
       // What the person said last, and whether a photo came with it.
       const last = body.messages?.filter((m) => m.role === "user").at(-1)?.content;
@@ -80,6 +82,19 @@ function visitor() {
     return { status: res.status, body: await res.json().catch(() => ({})) };
   };
   return { call, get cookie() { return cookie; }, set cookie(v) { cookie = v; } };
+}
+
+/** Sends a message to the assistant and waits for its background job, giving back what a waiting page would end up with. */
+async function ask(who, payload) {
+  const started = await who.call("POST", "chat", payload);
+  if (started.status !== 200) return started;
+  for (let i = 0; i < 100; i++) {
+    const job = (await who.call("GET", "jobs?visible=1")).body.jobs.find((j) => j.id === started.body.job.id);
+    if (job && job.status === "done") return { status: 200, body: { reply: job.reply, changed: job.changed } };
+    if (job && job.status === "error") return { status: 502, body: { error: job.error } };
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return { status: 504, body: { error: "the job never finished" } };
 }
 
 const routine = (name) => ({
@@ -139,8 +154,8 @@ try {
   await ana.call("POST", "logout");
   check("after signing out the routine is not shown", (await ana.call("GET", "state")).body.routine === null);
 
-  const chat = await phone.call("POST", "chat", { history: [{ role: "user", content: "hi" }] });
-  check("with no API key the assistant says it is not connected", chat.status === 502 && /not connected/.test(chat.body.error ?? ""));
+  const chat = await ask(phone, { history: [{ role: "user", content: "hi" }] });
+  check("with no API key the assistant says it is not connected", chat.status === 400 && /not connected/.test(chat.body.error ?? ""));
 
   // Connecting a person's own key.
   check("with no key, the assistant shows as off", (await phone.call("GET", "me")).body.spotter === false);
@@ -165,7 +180,7 @@ try {
   check("the other provider connects and its model is found", linked.status === 200 && linked.body.provider === "other" && linked.body.model === "odysseus-1" && linked.body.name === "Odysseus AI");
   check("its token does not come back either", !JSON.stringify([linked.body, (await phone.call("GET", "me")).body]).includes(OTHER_TOKEN));
   await phone.call("PUT", "state", { ...(await phone.call("GET", "state")).body, routine: null });
-  const asked = await phone.call("POST", "chat", { history: [{ role: "user", content: "Write me a routine" }] });
+  const asked = await ask(phone, { history: [{ role: "user", content: "Write me a routine" }] });
   check("the assistant runs on it and its tool call changes the routine", asked.status === 200 && asked.body.changed === true && /one-day routine/.test(asked.body.reply));
   check("the model is asked to skip its thinking step", sawNoThink === true && (await phone.call("GET", "me")).body.key.noThink === true);
   check("the routine it wrote is saved", (await phone.call("GET", "state")).body.routine?.name === "From Odysseus");
@@ -175,41 +190,66 @@ try {
   const fresh = async () => (await phone.call("GET", "state")).body;
   check("a new account has an empty profile and food log", (await fresh()).profile.age === null && (await fresh()).food.length === 0);
   check("an under-18 age is refused", (await phone.call("PUT", "state", { ...(await fresh()), profile: { ...(await fresh()).profile, age: 15, heightIn: 66, weightLb: 130 } })).status === 400);
-  await phone.call("POST", "chat", { history: [{ role: "user", content: "I am 30, male, 5 ft 10, 180 lb" }], today });
+  await ask(phone, { history: [{ role: "user", content: "I am 30, male, 5 ft 10, 180 lb" }], today });
   const withProfile = await fresh();
   check("the assistant saves a profile and a target follows from it", withProfile.profile.age === 30 && withProfile.profile.weightLb === 180 && withProfile.profile.targetBy === "suggested" && withProfile.profile.targetLb < 180);
-  const tooLow = await phone.call("POST", "chat", { history: [{ role: "user", content: "set my target" }], today });
+  const tooLow = await ask(phone, { history: [{ role: "user", content: "set my target" }], today });
   check("a target below the healthy range is refused", tooLow.status === 200 && (await fresh()).profile.targetLb === withProfile.profile.targetLb);
-  const typed = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today: two eggs and toast" }], today });
+  const typed = await ask(phone, { history: [{ role: "user", content: "Log what I ate today: two eggs and toast" }], today });
   check("food typed to the assistant is logged for today", typed.body.changed === true && (await fresh()).food.some((f) => f.name === "Two eggs and toast" && f.date === today && f.calories === 320 && f.by === "spotter"));
-  const snapped = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, image: { type: "image/jpeg", data: "/9j/".padEnd(400, "A") } });
+  const snapped = await ask(phone, { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, image: { type: "image/jpeg", data: "/9j/".padEnd(400, "A") } });
   check("a photo reaches the model and its food is logged", snapped.body.changed === true && (await fresh()).food.some((f) => f.name === "Burrito from the photo"));
   const jpeg = { type: "image/jpeg", data: "/9j/".padEnd(400, "A") };
-  await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photos." }], today, images: [jpeg, jpeg, jpeg] });
+  await ask(phone, { history: [{ role: "user", content: "Log what I ate today. It is in the photos." }], today, images: [jpeg, jpeg, jpeg] });
   check("several photos reach the model together", photosSeen === 3);
-  check("more than four photos are refused", (await phone.call("POST", "chat", { history: [{ role: "user", content: "hi" }], today, images: [jpeg, jpeg, jpeg, jpeg, jpeg] })).status !== 200);
+  check("more than four photos are refused", (await ask(phone, { history: [{ role: "user", content: "hi" }], today, images: [jpeg, jpeg, jpeg, jpeg, jpeg] })).status !== 200);
   // A separate model for photos on the same server.
   check("a photo model that does not exist is refused", (await phone.call("PUT", "key/models", { model: "odysseus-1", visionModel: "bad name!" })).status === 400);
   const two = await phone.call("PUT", "key/models", { model: "odysseus-1", visionModel: "odysseus-vl" });
   check("the photo model is saved without the token being sent again", two.status === 200 && two.body.visionModel === "odysseus-vl" && two.body.model === "odysseus-1" && two.body.last4 === OTHER_TOKEN.slice(-4));
   mainModelSawPhoto = false;
-  await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, images: [jpeg] });
+  await ask(phone, { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, images: [jpeg] });
   check("a message with a photo goes to the photo model, with a cap on its answer", photoModel === "odysseus-vl" && photoMaxTokens === 1500 && mainModelSawPhoto === false);
-  await phone.call("POST", "chat", { history: [{ role: "user", content: "Write me a routine" }], today });
+  await ask(phone, { history: [{ role: "user", content: "Write me a routine" }], today });
   await phone.call("PUT", "key/models", { model: "odysseus-1", visionModel: "vl-notools" });
   const countBefore = (await fresh()).food.length;
-  const relayed = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, images: [jpeg] });
+  const relayed = await ask(phone, { history: [{ role: "user", content: "Log what I ate today. It is in the photo." }], today, images: [jpeg] });
   check("a photo model without tool calls describes the photo and the main model logs it", relayed.status === 200 && relayed.body.changed === true && describedTo === "odysseus-1" && mainModelSawPhoto === false && (await fresh()).food.length === countBefore + 1);
   await phone.call("PUT", "key/models", { model: "odysseus-1", visionModel: "" });
   check("clearing the photo model sends photos to the main model again", (await phone.call("GET", "me")).body.key.visionModel === undefined);
-  const blind = await phone.call("POST", "chat", { history: [{ role: "user", content: "text-only: log what I ate" }], today, image: { type: "image/jpeg", data: "/9j/".padEnd(400, "A") } });
+  const blind = await ask(phone, { history: [{ role: "user", content: "text-only: log what I ate" }], today, image: { type: "image/jpeg", data: "/9j/".padEnd(400, "A") } });
   check("a model that cannot read pictures gets a plain explanation", blind.status === 502 && /cannot read pictures/.test(blind.body.error) && !/mmproj/.test(blind.body.error));
-  check("something that is not a picture is refused", (await phone.call("POST", "chat", { history: [{ role: "user", content: "hi" }], today, image: { type: "text/html", data: "<script>".padEnd(400, "x") } })).status !== 200);
+  check("something that is not a picture is refused", (await ask(phone, { history: [{ role: "user", content: "hi" }], today, image: { type: "text/html", data: "<script>".padEnd(400, "x") } })).status !== 200);
   const before = await fresh();
   const { profile, food, checkedOn, burned, ...older } = before;
   const fromOldTab = await phone.call("PUT", "state", older);
   check("a save from an older page keeps the food log and profile", fromOldTab.status === 200 && fromOldTab.body.food.length === before.food.length && fromOldTab.body.profile.age === 30);
   check("another visitor has none of it", (await ben.call("GET", "state")).body.food.length === 0);
+
+  // Work carries on in the background, whoever is or is not watching.
+  const begun = await phone.call("POST", "chat", { history: [{ role: "user", content: "Log what I ate today: two eggs and toast" }], today, kind: "food" });
+  check("a message is answered with a job, at once", begun.status === 200 && begun.body.job?.status === "running" && begun.body.job.kind === "food");
+  await new Promise((r) => setTimeout(r, 1500));
+  const unseen = (await phone.call("GET", "jobs?visible=0")).body.jobs.find((j) => j.id === begun.body.job.id);
+  check("it finishes with nobody asking after it", unseen?.status === "done" && unseen.changed === true && !unseen.seen);
+  check("a page on screen marks the result as seen", (await phone.call("GET", "jobs?visible=1")).body.jobs.find((j) => j.id === begun.body.job.id)?.seen === true);
+  check("another visitor sees none of those jobs", (await ben.call("GET", "jobs")).body.jobs.length === 0);
+  slow = true;
+  const long = await phone.call("POST", "chat", { history: [{ role: "user", content: "Write me a routine" }], today });
+  await phone.call("POST", "jobs/cancel", { id: long.body.job.id });
+  await new Promise((r) => setTimeout(r, 400));
+  slow = false;
+  check("a job can be stopped", (await phone.call("GET", "jobs")).body.jobs.find((j) => j.id === long.body.job.id)?.error === "Stopped.");
+
+  // Notifications.
+  const keyInfo = await phone.call("GET", "push");
+  check("the notification key is given out and nothing is subscribed yet", typeof keyInfo.body.key === "string" && keyInfo.body.key.length > 60 && keyInfo.body.on === false);
+  const fakeKeys = { p256dh: "B".padEnd(87, "A"), auth: "A".repeat(22) };
+  check("a notification address that is not a push service is refused", (await phone.call("POST", "push", { subscription: { endpoint: "https://evil.example/push", keys: fakeKeys } })).status === 400 && (await phone.call("POST", "push", { subscription: { endpoint: "http://localhost:3299/api/me", keys: fakeKeys } })).status === 400);
+  const pushOn = await phone.call("POST", "push", { subscription: { endpoint: "https://fcm.googleapis.com/fcm/send/smoke-test", keys: fakeKeys } });
+  check("a real push service address is accepted", pushOn.status === 200 && (await phone.call("GET", "push")).body.on === true && (await ben.call("GET", "push")).body.on === false);
+  await phone.call("DELETE", "push", { endpoint: "https://fcm.googleapis.com/fcm/send/smoke-test" });
+  check("notifications can be turned off again", (await phone.call("GET", "push")).body.on === false);
   check("disconnecting the other provider removes it", (await phone.call("DELETE", "key")).body.source === null && (await phone.call("GET", "me")).body.spotter === false);
 
   check("erasing needs the password", (await phone.call("DELETE", "me", { password: "nope" })).status === 400);

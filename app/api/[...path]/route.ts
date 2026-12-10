@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
 import * as auth from "@/lib/auth";
 import { chat, connectKey, connection, disconnectKey, setModels, spotterError } from "@/lib/spotter";
+import { cancelJob, listJobs, startJob } from "@/lib/jobs";
+import * as push from "@/lib/push";
 import { Conflict, getState, putState } from "@/lib/state";
+import { ZodError } from "zod";
 import { ASSISTANT } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -92,17 +95,43 @@ async function handle(request: Request, path: string[], me: auth.Identity, addre
       auth.deleteAccount(me, await body());
       return { body: { ok: true }, cookie: null };
 
+    // A message to the assistant. It is checked here, then worked on in the background: the reply is the job to ask after.
     case "POST chat": {
       if (overLimit(`chat:${address}`, 30, 60 * 60_000)) throw new Refused(`Too many messages to ${ASSISTANT} from this network. Try again in an hour.`, 429);
+      const sent = await body(MAX_CHAT_BODY);
+      const kind = sent.kind === "food" ? "food" : "chat";
+      let work;
       try {
-        const sent = await body(MAX_CHAT_BODY);
-        return { body: await chat(me.id, sent.history, { today: sent.today, image: sent.image, images: sent.images }, request.signal) };
+        work = chat(me.id, sent.history, { today: sent.today, image: sent.image, images: sent.images });
       } catch (error) {
-        if (error instanceof Refused) throw error;
-        console.error("chat failed", error);
-        throw new Refused(spotterError(error), 502);
+        throw new Refused(spotterError(error), error instanceof Error && !(error instanceof ZodError) ? 400 : 422);
       }
+      const job = startJob(me.id, kind, work, spotterError, (done) => {
+        // Nobody had the site on screen when it finished: tell their phone.
+        if (done.seen) return;
+        const words = (done.reply ?? done.error ?? "").replace(/\*\*/g, "").replace(/\s+/g, " ").slice(0, 160);
+        void push.notify(me.id, done.status === "error"
+          ? { title: `${ASSISTANT} hit a problem`, body: words, url: kind === "food" ? "/calorie" : "/spotter", tag: done.id }
+          : { title: kind === "food" ? (done.changed ? "Food logged" : `${ASSISTANT} could not log that`) : `${ASSISTANT} replied`, body: words, url: kind === "food" ? "/calorie" : "/spotter", tag: done.id });
+      });
+      return { body: { job } };
     }
+    // How background work is going. `visible=1` means a page is on screen to show the result.
+    case "GET jobs":
+      return { body: { jobs: listJobs(me.id, new URL(request.url).searchParams.get("visible") === "1") } };
+    case "POST jobs/cancel":
+      cancelJob(me.id, String((await body()).id ?? ""));
+      return { body: { ok: true } };
+
+    // Notifications: the key a browser needs to subscribe, and the browsers that have.
+    case "GET push":
+      return { body: { key: push.publicKey(), on: push.subscribed(me.id) } };
+    case "POST push":
+      push.subscribe(me.id, (await body()).subscription, request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "");
+      return { body: { ok: true } };
+    case "DELETE push":
+      push.unsubscribe(me.id, (await body()).endpoint);
+      return { body: { ok: true } };
   }
   throw new Refused("Not found.", 404);
 }

@@ -274,7 +274,12 @@ const Extra = z.object({
 });
 type Photo = z.infer<typeof Picture>;
 
-export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {}, signal?: AbortSignal): Promise<{ reply: string; changed: boolean }> {
+/**
+ * Checks a message to the assistant and returns the work of answering it.
+ * Anything wrong with the message itself is thrown here, at once; the work
+ * can then be run in the background.
+ */
+export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {}): (signal?: AbortSignal) => Promise<{ reply: string; changed: boolean }> {
   const extra = Extra.parse(rawExtra);
   const day = extra.today ?? today();
   const photos: Photo[] = extra.images?.length ? extra.images : extra.image ? [extra.image] : [];
@@ -285,6 +290,7 @@ export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown
   if (history.at(-1)!.role !== "user") throw new Error("Nothing to answer.");
   if (!own) spend(owner);
 
+  return async (signal) => {
   let changed = false;
   const apply = (edit: (routine: Routine | null) => RoutineInput) => {
     const state = getState(owner);
@@ -441,6 +447,7 @@ export async function chat(owner: string, rawHistory: unknown, rawExtra: unknown
   const reply = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim();
   if (message.stop_reason === "refusal") return { reply: reply || `${ASSISTANT} can't help with that one.`, changed };
   return { reply: reply || (changed ? "Done. Your routine is updated." : "I didn't get that. Try again?"), changed };
+  };
 }
 
 /** The same conversation and tools on an OpenAI-style provider: ask, run the tools it calls, repeat until it answers in words. */

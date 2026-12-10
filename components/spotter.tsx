@@ -5,30 +5,45 @@ import { usePathname } from "next/navigation";
 import { createContext, Fragment, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, useBoard } from "./board";
 import { addPhotos, MOST_PHOTOS, type Photo } from "./photo";
+import { enablePush, pushState, type PushState } from "./push";
 import { Thinking } from "./Rope";
 import { localDate } from "@/lib/types";
 
 // Conversations with the assistant, shared by the side panel and the full
 // page so both show the same thing. They are kept in this browser only.
+//
+// Every message is worked on by the server in the background. This page only
+// remembers which jobs it is waiting for and asks after them, so the answer
+// arrives whether the person stays, moves to another page, or comes back later.
 type Turn = { role: "user" | "assistant"; content: string; /** How many photos went with this message. The photos themselves are not kept. */ photos?: number; photo?: boolean };
-export type Chat = { id: string; title: string; turns: Turn[]; updatedAt: string };
+export type Chat = { id: string; title: string; turns: Turn[]; updatedAt: string; /** The job answering the last message. */ pending?: string; /** Why the last message was not answered. */ failed?: string };
+type Job = { id: string; kind: "chat" | "food"; status: "running" | "done" | "error"; reply?: string; changed?: boolean; error?: string };
+type FoodLog = { /** The job working out the calories, while there is one. */ pending?: string; /** What came back last. */ note?: { text: string; bad?: boolean } };
 type Spotter = {
   /** The open conversation's messages. Empty for a new chat. */
   turns: Turn[];
   chats: Chat[];
   chatId: string | null;
+  /** The open conversation is waiting for an answer. */
   busy: boolean;
+  /** Something is being worked on, in any conversation or on the Calorie page. */
+  working: boolean;
   error: string;
   open: boolean;
   setOpen: (open: boolean) => void;
-  /** Sends a message and applies whatever he changes. Resolves when he has answered. */
+  /** Sends a message. It is answered in the background; the reply appears in its conversation when it is ready. */
   send: (text: string, photos?: Photo[]) => Promise<void>;
   stop: () => void;
   newChat: () => void;
   openChat: (id: string) => void;
   forget: (id: string) => void;
+  /** Food logging from the Calorie page: the same background work, kept apart from the conversations. */
+  food: FoodLog;
+  logFood: (content: string, photos: Photo[]) => Promise<boolean>;
+  clearFoodNote: () => void;
 };
 const KEEP = "wakeset-chats";
+const KEEP_FOOD = "wakeset-food-job";
 const OLD_KEEP = "wakeset-chat";
 const KEEP_OPEN = "wakeset-spotter-open";
 const MOST = 30;
@@ -37,20 +52,26 @@ export const useSpotter = () => useContext(Ctx)!;
 const newId = () => Math.random().toString(36).slice(2, 10);
 
 export function SpotterProvider({ children }: { children: ReactNode }) {
-  const { flush, reload, toast } = useBoard();
+  const { flush, reload, toast, me } = useBoard();
   const [chats, setChats] = useState<Chat[]>([]);
   const [chatId, setChatId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [sendError, setSendError] = useState("");
+  const [food, setFoodState] = useState<FoodLog>({});
   const [open, setOpenState] = useState(false);
-  const latest = useRef<{ chats: Chat[]; chatId: string | null }>({ chats: [], chatId: null });
-  const running = useRef<AbortController | null>(null);
+  const latest = useRef<{ chats: Chat[]; chatId: string | null; food: FoodLog }>({ chats: [], chatId: null, food: {} });
+  const sending = useRef(false);
+  const name = me?.assistant ?? "Spotter";
 
   const keep = (next: Chat[], id: string | null) => {
-    latest.current = { chats: next, chatId: id };
+    latest.current = { ...latest.current, chats: next, chatId: id };
     setChats(next);
     setChatId(id);
     try { localStorage.setItem(KEEP, JSON.stringify({ chats: next, chatId: id })); } catch { /* storage is full or off */ }
+  };
+  const setFood = (next: FoodLog) => {
+    latest.current = { ...latest.current, food: next };
+    setFoodState(next);
+    try { if (next.pending) localStorage.setItem(KEEP_FOOD, next.pending); else localStorage.removeItem(KEEP_FOOD); } catch { /* not remembered across a reload */ }
   };
 
   useEffect(() => {
@@ -63,6 +84,8 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
         if (old.length) { const id = newId(); keep([{ id, title: old[0].content.slice(0, 80), turns: old, updatedAt: new Date().toISOString() }], id); }
         localStorage.removeItem(OLD_KEEP);
       }
+      const waiting = localStorage.getItem(KEEP_FOOD);
+      if (waiting) setFood({ pending: waiting });
       // Only a wide screen has room to keep the panel docked; on a phone it would cover the page on every visit.
       setOpenState(localStorage.getItem(KEEP_OPEN) === "1" && window.innerWidth >= 1180);
     } catch { /* start fresh */ }
@@ -74,51 +97,134 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
     try { localStorage.setItem(KEEP_OPEN, value ? "1" : "0"); } catch { /* not remembered */ }
   }, []);
 
-  /** Writes the open conversation's messages, creating the conversation on its first message. */
-  const write = (turns: Turn[]) => {
-    const { chats: all, chatId: id } = latest.current;
-    const now = new Date().toISOString();
-    if (id && all.some((c) => c.id === id)) return keep(all.map((c) => (c.id === id ? { ...c, turns, updatedAt: now } : c)), id);
-    const fresh = { id: newId(), title: turns[0].content.slice(0, 80), turns, updatedAt: now };
-    keep([fresh, ...all].slice(0, MOST), fresh.id);
+  const patch = (id: string, change: (chat: Chat) => Chat) => keep(latest.current.chats.map((c) => (c.id === id ? change(c) : c)), latest.current.chatId);
+
+  /** Hands a message to the server, which answers it in the background. Returns the job to ask after. */
+  const start = async (kind: Job["kind"], history: Turn[], photos: Photo[]) => {
+    // Save anything still pending first, so he reads the routine as it is on screen.
+    await flush();
+    const { job } = await api<{ job: Job }>("POST", "chat", { kind, history: history.slice(-30).map(({ role, content }) => ({ role, content })), today: localDate(), ...(photos.length ? { images: photos.map(({ type, data }) => ({ type, data })) } : {}) });
+    return job.id;
   };
-  const current = () => latest.current.chats.find((c) => c.id === latest.current.chatId)?.turns ?? [];
 
   const send = useCallback(async (text: string, photos: Photo[] = []) => {
     const content = text.trim() || (photos.length ? (photos.length > 1 ? "Here are photos of what I ate. Log it." : "Here is a photo of what I ate. Log it.") : "");
-    if (!content || running.current) return;
-    const control = (running.current = new AbortController());
-    const history: Turn[] = [...current(), { role: "user", content, ...(photos.length ? { photos: photos.length } : {}) }];
-    write(history);
-    setError("");
-    setBusy(true);
+    const { chats: all, chatId: at } = latest.current;
+    const current = all.find((c) => c.id === at);
+    if (!content || sending.current || current?.pending) return;
+    sending.current = true;
+    setSendError("");
+    const turn: Turn = { role: "user", content, ...(photos.length ? { photos: photos.length } : {}) };
+    const now = new Date().toISOString();
+    const id = current?.id ?? newId();
+    // The message shows at once; the conversation is created on its first message.
+    if (current) keep(all.map((c) => (c.id === id ? { ...c, turns: [...c.turns, turn], updatedAt: now, failed: undefined } : c)), id);
+    else keep([{ id, title: content.slice(0, 80), turns: [turn], updatedAt: now }, ...all].slice(0, MOST), id);
     try {
-      // Save anything still pending first, so he reads the routine as it is on screen.
-      await flush();
-      const { reply, changed } = await api<{ reply: string; changed: boolean }>("POST", "chat", { history: history.slice(-30).map(({ role, content }) => ({ role, content })), today: localDate(), ...(photos.length ? { images: photos.map(({ type, data }) => ({ type, data })) } : {}) }, control.signal);
-      write([...history, { role: "assistant", content: reply }]);
-      if (changed) {
-        await reload();
-        toast("Routine updated");
-      }
+      const job = await start("chat", [...(current?.turns ?? []), turn], photos);
+      patch(id, (c) => ({ ...c, pending: job }));
     } catch (e) {
-      // Stopped by the person. He may already have changed the routine, so read it again.
-      if ((e as Error).name === "AbortError") await reload();
-      else setError((e as Error).message);
+      patch(id, (c) => ({ ...c, failed: (e as Error).message }));
     } finally {
-      running.current = null;
-      setBusy(false);
+      sending.current = false;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [flush, reload, toast]);
+  }, [flush]);
 
-  const stop = useCallback(() => running.current?.abort(), []);
-  const newChat = useCallback(() => { if (!running.current) { keep(latest.current.chats, null); setError(""); } }, []);
-  const openChat = useCallback((id: string) => { if (!running.current) { keep(latest.current.chats, id); setError(""); } }, []);
+  const logFood = useCallback(async (content: string, photos: Photo[]) => {
+    if (latest.current.food.pending) return false;
+    setFood({});
+    try {
+      setFood({ pending: await start("food", [{ role: "user", content }], photos) });
+      return true;
+    } catch (e) {
+      setFood({ note: { text: (e as Error).message, bad: true } });
+      return false;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flush]);
+
+  // While anything is being worked on, ask the server how it is going. A page that is not on screen says so,
+  // so that the server knows to send a notification instead.
+  const waiting = [...chats.map((c) => c.pending), food.pending].filter(Boolean).join(",");
+  useEffect(() => {
+    if (!waiting) return;
+    let stopped = false;
+    const check = async () => {
+      let jobs: Job[];
+      try {
+        ({ jobs } = await api<{ jobs: Job[] }>("GET", `jobs?visible=${document.visibilityState === "visible" ? 1 : 0}`));
+      } catch { return; /* offline for a moment: try again on the next round */ }
+      if (stopped) return;
+      let changed = false;
+      const settle = (id: string): Job | null => {
+        const job = jobs.find((j) => j.id === id);
+        // A job the server no longer has was cleared away with the person's data.
+        if (!job) return { id, kind: "chat", status: "error", error: "That request was lost. Send it again." };
+        return job.status === "running" ? null : job;
+      };
+      for (const chat of latest.current.chats) {
+        const job = chat.pending ? settle(chat.pending) : null;
+        if (!job) continue;
+        changed ||= Boolean(job.changed);
+        patch(chat.id, (c) => job.status === "done"
+          ? { ...c, pending: undefined, turns: [...c.turns, { role: "assistant", content: job.reply ?? "" }], updatedAt: new Date().toISOString() }
+          : { ...c, pending: undefined, failed: job.error === "Stopped." ? undefined : job.error });
+        if (job.status === "done") toast(job.changed ? "Routine updated" : `${name} replied`);
+      }
+      const foodJob = latest.current.food.pending ? settle(latest.current.food.pending) : null;
+      if (foodJob) {
+        changed ||= Boolean(foodJob.changed);
+        setFood({ note: foodJob.status === "done" ? { text: foodJob.reply ?? "", bad: !foodJob.changed } : { text: foodJob.error ?? "Something went wrong.", bad: true } });
+        if (foodJob.status === "done" && foodJob.changed) toast("Food logged");
+      }
+      if (changed) await reload();
+    };
+    const timer = setInterval(check, 2500);
+    // Coming back to the tab asks at once instead of waiting for the next round.
+    const onVisible = () => { if (document.visibilityState === "visible") check(); };
+    document.addEventListener("visibilitychange", onVisible);
+    check();
+    return () => { stopped = true; clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waiting]);
+
+  const current = chats.find((c) => c.id === chatId);
+  const stop = useCallback(() => {
+    const chat = latest.current.chats.find((c) => c.id === latest.current.chatId);
+    if (!chat?.pending) return;
+    api("POST", "jobs/cancel", { id: chat.pending }).catch(() => {});
+    patch(chat.id, (c) => ({ ...c, pending: undefined }));
+    // He may already have changed the routine before being stopped.
+    reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reload]);
+  const newChat = useCallback(() => { keep(latest.current.chats, null); setSendError(""); }, []);
+  const openChat = useCallback((id: string) => { keep(latest.current.chats, id); setSendError(""); }, []);
   const forget = useCallback((id: string) => keep(latest.current.chats.filter((c) => c.id !== id), latest.current.chatId === id ? null : latest.current.chatId), []);
+  const clearFoodNote = useCallback(() => { if (!latest.current.food.pending) setFood({}); }, []);
 
-  const turns = chats.find((c) => c.id === chatId)?.turns ?? [];
-  return <Ctx.Provider value={{ turns, chats, chatId, busy, error, open, setOpen, send, stop, newChat, openChat, forget }}>{children}</Ctx.Provider>;
+  return (
+    <Ctx.Provider value={{ turns: current?.turns ?? [], chats, chatId, busy: Boolean(current?.pending), working: Boolean(waiting), error: current?.failed ?? sendError, open, setOpen, send, stop, newChat, openChat, forget, food, logFood, clearFoodNote }}>
+      {children}
+    </Ctx.Provider>
+  );
+}
+
+/** While something is being worked on: a reminder that leaving is fine, and the way to be told when it is done. */
+export function NotifyPrompt() {
+  const [state, setState] = useState<PushState | "asking">("asking");
+  const [error, setError] = useState("");
+  useEffect(() => { pushState().then(setState).catch(() => setState("unsupported")); }, []);
+  if (state === "asking") return null;
+  return (
+    <p className="quiet small notify">
+      You can leave this page; it carries on in the background.{" "}
+      {state === "on" && "You will get a notification when it is done."}
+      {state === "off" && <button type="button" className="link" onClick={() => enablePush().then(() => setState("on"), (e) => setError((e as Error).message))}>Notify me when it is done</button>}
+      {error && <span className="notify-error"> {error}</span>}
+    </p>
+  );
 }
 
 /** A reply set out as written: paragraphs, lists, and bold. Nothing in it is treated as markup. */
@@ -173,6 +279,7 @@ export function SpotterChat() {
         )}
         {turns.map((t, i) => <div key={i} className={`bubble ${t.role}`}>{t.role === "assistant" ? <Formatted text={t.content} /> : t.content}{(t.photos || t.photo) && <span className="photo-note">{(t.photos ?? 1) > 1 ? `${t.photos} photos` : "Photo"} attached (not kept)</span>}</div>)}
         {busy && <div className="bubble assistant thinking"><Thinking>{name} is working on it…</Thinking></div>}
+        {busy && <NotifyPrompt />}
         {error && <p className="problem" role="alert">{error}</p>}
       </div>
       {attachError && <p className="problem" role="alert">{attachError}</p>}
@@ -207,7 +314,7 @@ export function SpotterChat() {
 export function SpotterPanel() {
   const path = usePathname();
   const { me } = useBoard();
-  const { open, setOpen, turns, newChat, busy } = useSpotter();
+  const { open, setOpen, turns, newChat } = useSpotter();
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
@@ -231,7 +338,7 @@ export function SpotterPanel() {
       <div className="card-head">
         <h2>{name}</h2>
         <div className="row">
-          {turns.length > 0 && <button className="btn sm" onClick={newChat} disabled={busy}>New chat</button>}
+          {turns.length > 0 && <button className="btn sm" onClick={newChat}>New chat</button>}
           <button className="btn sm" onClick={() => setOpen(false)}>Close</button>
         </div>
       </div>
