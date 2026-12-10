@@ -28,9 +28,11 @@ type Turn = {
   job?: string;
   /** Why this message was never answered: stopped, or steered past. */
   dropped?: string;
+  /** For an answer: the job that wrote it, so it can go on being typed out from where the live text had reached. */
+  from?: string;
 };
 export type Chat = { id: string; title: string; turns: Turn[]; updatedAt: string; /** An earlier version kept one waiting job here. */ pending?: string; /** Why the last message was not answered. */ failed?: string };
-type Job = { id: string; kind: "chat" | "food"; status: "queued" | "running" | "done" | "error"; reply?: string; changed?: boolean; error?: string };
+type Job = { id: string; kind: "chat" | "food"; status: "queued" | "running" | "done" | "error"; reply?: string; changed?: boolean; error?: string; /** The answer as far as it has been written. */ partial?: string };
 type FoodLog = { /** The jobs working out calories, oldest first. */ pending: string[]; /** What came back last. */ note?: { text: string; bad?: boolean } };
 type Spotter = {
   /** The open conversation's messages. Empty for a new chat. */
@@ -42,6 +44,8 @@ type Spotter = {
   /** Something is being worked on, in any conversation or on the Calorie page. */
   working: boolean;
   error: string;
+  /** Answers still being written, by job: the text so far. */
+  partials: Record<string, string>;
   open: boolean;
   setOpen: (open: boolean) => void;
   /** Sends a message. If one is still being answered, this one waits in line behind it. */
@@ -74,6 +78,7 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
   const [chatId, setChatId] = useState<string | null>(null);
   const [food, setFoodState] = useState<FoodLog>({ pending: [] });
   const [open, setOpenState] = useState(false);
+  const [partials, setPartials] = useState<Record<string, string>>({});
   const latest = useRef<{ chats: Chat[]; chatId: string | null; food: FoodLog }>({ chats: [], chatId: null, food: { pending: [] } });
   /** Messages are handed to the server one at a time, so each knows the job it follows. */
   const line = useRef<Promise<unknown>>(Promise.resolve());
@@ -192,6 +197,9 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
         ({ jobs } = await api<{ jobs: Job[] }>("GET", `jobs?visible=${document.visibilityState === "visible" ? 1 : 0}`));
       } catch { return; /* offline for a moment: try again on the next round */ }
       if (stopped) return;
+      // What is being written right now, for the conversations to show as it comes.
+      const writing = Object.fromEntries(jobs.flatMap((j) => (j.status === "running" && j.partial ? [[j.id, j.partial]] : [])));
+      setPartials((before) => (JSON.stringify(before) === JSON.stringify(writing) ? before : writing));
       let changed = false;
       const settle = (id: string): Job | null => {
         const job = jobs.find((j) => j.id === id);
@@ -209,7 +217,7 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
             if (at < 0) return c;
             const turns = c.turns.map((t) => (t.job === id ? { ...t, job: undefined, ...(job.status === "error" ? { dropped: job.error === "Stopped." ? "stopped" : "not answered" } : {}) } : t));
             // The answer goes straight after the message it answers, ahead of any follow-ups still waiting.
-            if (job.status === "done") turns.splice(at + 1, 0, { role: "assistant", content: job.reply ?? "" });
+            if (job.status === "done") { turns.splice(at + 1, 0, { role: "assistant", content: job.reply ?? "", from: id }); startTyping(id); }
             return { ...c, turns, updatedAt: new Date().toISOString(), failed: job.status === "error" && job.error !== "Stopped." ? job.error : c.failed };
           });
           if (job.status === "done") toast(job.changed ? "Routine updated" : `${name} replied`);
@@ -224,7 +232,9 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
       }
       if (changed) await reload();
     };
-    const timer = setInterval(check, 2500);
+    // Often while the page is on screen, so text appears as it is written; rarely when it is not.
+    const timer = setInterval(() => { if (document.visibilityState === "visible" || ++idle % 4 === 0) check(); }, 700);
+    let idle = 0;
     // Coming back to the tab asks at once instead of waiting for the next round.
     const onVisible = () => { if (document.visibilityState === "visible") check(); };
     document.addEventListener("visibilitychange", onVisible);
@@ -251,7 +261,7 @@ export function SpotterProvider({ children }: { children: ReactNode }) {
   const clearFoodNote = useCallback(() => setFood({ pending: latest.current.food.pending }), []);
 
   return (
-    <Ctx.Provider value={{ turns: current?.turns ?? [], chats, chatId, busy: jobsOf(current).length > 0, working: Boolean(waiting), error: current?.failed ?? "", open, setOpen, send, steer, stop, newChat, openChat, forget, food, logFood, clearFoodNote }}>
+    <Ctx.Provider value={{ turns: current?.turns ?? [], chats, chatId, busy: jobsOf(current).length > 0, working: Boolean(waiting), error: current?.failed ?? "", partials, open, setOpen, send, steer, stop, newChat, openChat, forget, food, logFood, clearFoodNote }}>
       {children}
     </Ctx.Provider>
   );
@@ -273,6 +283,43 @@ export function NotifyPrompt() {
   );
 }
 
+// How far each answer has been typed out, by the job that wrote it. Kept outside the components so that the live
+// text and the finished message, which are different elements, carry on from the same place.
+const typedTo = new Map<string, number>();
+/** Marks a finished answer to be typed out from wherever its live text had reached (the start, if none was seen). */
+const startTyping = (job: string) => { if (!typedTo.has(job)) typedTo.set(job, 0); };
+
+/** Text that writes itself out quickly, keeping up as more arrives, the way an answer is written. */
+function Typed({ job, text, live = false }: { job: string; text: string; live?: boolean }) {
+  const still = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const [shown, setShown] = useState(() => (still ? text.length : Math.min(typedTo.get(job) ?? 0, text.length)));
+  const target = useRef(text.length);
+  target.current = text.length;
+  useEffect(() => {
+    if (still) { setShown(text.length); typedTo.set(job, text.length); return; }
+    let frame = 0;
+    let last = performance.now();
+    const step = (time: number) => {
+      const passed = Math.min(100, time - last);
+      last = time;
+      setShown((at) => {
+        const left = target.current - at;
+        if (left <= 0) return at;
+        // Faster the further behind it is, so it never lags the writer by more than a moment.
+        const next = Math.min(target.current, at + Math.max(1, Math.round((Math.max(120, left * 6) * passed) / 1000)));
+        typedTo.set(job, next);
+        return next;
+      });
+      frame = requestAnimationFrame(step);
+    };
+    frame = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frame);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job]);
+  const writing = live || shown < text.length;
+  return <div className={writing ? "typing" : undefined}><Formatted text={text.slice(0, shown).replace(/\*\*([^*\n]*)$/, "$1")} /></div>;
+}
+
 /** A reply set out as written: paragraphs, lists, and bold. Nothing in it is treated as markup. */
 export function Formatted({ text }: { text: string }) {
   const inline = (line: string) => line.split(/(\*\*[^*]+\*\*)/g).map((part, i) => (/^\*\*[^*]+\*\*$/.test(part) ? <strong key={i}>{part.slice(2, -2)}</strong> : <Fragment key={i}>{part}</Fragment>));
@@ -292,13 +339,13 @@ export function Formatted({ text }: { text: string }) {
 /** The conversation: what has been said, then the box to write in. */
 export function SpotterChat() {
   const { me, state } = useBoard();
-  const { turns, busy, error, send, steer, stop } = useSpotter();
+  const { turns, busy, error, send, steer, stop, partials } = useSpotter();
   const [draft, setDraft] = useState("");
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [attachError, setAttachError] = useState("");
   const picker = useRef<HTMLInputElement>(null);
   const log = useRef<HTMLDivElement>(null);
-  useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight }); }, [turns, busy, error]);
+  useEffect(() => { log.current?.scrollTo({ top: log.current.scrollHeight }); }, [turns, busy, error, partials]);
 
   if (!me || !state) return <div className="chat-log"><div className="empty"><Thinking>Loading…</Thinking></div></div>;
   const name = me.assistant;
@@ -328,13 +375,15 @@ export function SpotterChat() {
         {turns.map((t, i) => (
           <Fragment key={t.key ?? i}>
             <div className={`bubble ${t.role}${t.job && i !== first ? " queued" : ""}${t.dropped ? " dropped" : ""}`}>
-              {t.role === "assistant" ? <Formatted text={t.content} /> : t.content}
+              {t.role !== "assistant" ? t.content : t.from && (typedTo.get(t.from) ?? t.content.length) < t.content.length ? <Typed job={t.from} text={t.content} /> : <Formatted text={t.content} />}
               {(t.photos || t.photo) && <span className="photo-note">{(t.photos ?? 1) > 1 ? `${t.photos} photos` : "Photo"} attached (not kept)</span>}
               {t.job && i !== first && <span className="photo-note">Waiting its turn</span>}
               {t.dropped && <span className="photo-note">{t.dropped === "steered" ? "Set aside when you steered" : t.dropped === "stopped" ? "Stopped" : t.dropped === "not sent" ? "Not sent" : "Not answered"}</span>}
             </div>
             {/* He is working on the first message still waiting; the rest are in line behind it. */}
-            {i === first && <div className="bubble assistant thinking"><Thinking>{name} is working on it…</Thinking></div>}
+            {i === first && (t.job && partials[t.job]
+              ? <div className="bubble assistant"><Typed job={t.job} text={partials[t.job]} live /></div>
+              : <div className="bubble assistant thinking"><Thinking>{name} is working on it…</Thinking></div>)}
           </Fragment>
         ))}
         {busy && <NotifyPrompt />}

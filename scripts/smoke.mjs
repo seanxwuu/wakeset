@@ -35,6 +35,21 @@ const fake = http.createServer((req, res) => {
       const body = JSON.parse(raw || "{}");
       // Slow on request, like a small self-hosted model, so that jobs can be caught mid-flight.
       if (slow && !req.waited) { req.waited = true; return void setTimeout(() => answer(), slow); }
+      // "stream:" messages are answered the way a streaming server does: a little at a time, as server-sent events.
+      const lastSaid = (body.messages ?? []).filter((m) => m.role === "user").at(-1)?.content;
+      if (body.stream && typeof lastSaid === "string" && lastSaid.startsWith("stream:")) {
+        const toolDone = body.messages.some((m) => m.role === "tool");
+        const parts = /tool/.test(lastSaid) && !toolDone
+          ? [{ tool_calls: [{ index: 0, id: "call_s", type: "function", function: { name: "log_food", arguments: "" } }] }, { tool_calls: [{ index: 0, function: { arguments: '{"items":[{"name":"Streamed ' } }] }, { tool_calls: [{ index: 0, function: { arguments: 'oats","calories":150}]}' } }] }]
+          : [{ content: "<think>let me" }, { content: " see</think>Hello " }, { content: "there, " }, { content: "friend." }];
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        let n = 0;
+        const tick = () => {
+          if (n < parts.length) { res.write(`data: ${JSON.stringify({ choices: [{ delta: parts[n++] }] })}\n\n`); return void setTimeout(tick, 350); }
+          res.end("data: [DONE]\n\n");
+        };
+        return tick();
+      }
       // "echo:" messages get back the conversation the model was given, to show what a queued or steered message saw.
       const spoken = (body.messages ?? []).filter((m) => m.role !== "system").map((m) => `${m.role}=${typeof m.content === "string" ? m.content : "[parts]"}`);
       if (spoken.some((line) => line.startsWith("user=echo:"))) return send(200, { choices: [{ message: { role: "assistant", content: spoken.at(-1).startsWith("user=echo:") ? `SAW ${spoken.join(" | ")}` : "ok" } }] });
@@ -281,6 +296,24 @@ try {
   await until(meal2.body.job.id);
   slow = 0;
   check("a second food log waits for the first and both are logged", meal2.body.job.status === "queued" && (await fresh()).food.length === mealsBefore + 2);
+  }
+
+  // Answers are read as they are written.
+  {
+    const started = await phone.call("POST", "chat", { history: [{ role: "user", content: "stream: say hello" }], today });
+    let seen = [];
+    for (let i = 0; i < 40; i++) {
+      const job = (await phone.call("GET", "jobs")).body.jobs.find((j) => j.id === started.body.job.id);
+      if (job.status !== "running") { seen.push(job.reply); break; }
+      if (job.partial) seen.push(job.partial);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const growing = [...new Set(seen)];
+    check("an answer can be read while it is being written", growing.length >= 3 && growing.every((text, i) => i === 0 || text.startsWith(growing[i - 1])) && growing.at(-1) === "Hello there, friend.");
+    check("thinking written out loud is not shown", growing.every((text) => !/think|let me see/.test(text)));
+    const before = (await fresh()).food.length;
+    const viaTool = await ask(phone, { history: [{ role: "user", content: "stream: tool, I ate oats" }], today });
+    check("a tool call that arrives in pieces still runs", viaTool.body.changed === true && viaTool.body.reply === "Hello there, friend." && (await fresh()).food.length === before + 1 && (await fresh()).food.some((f) => f.name === "Streamed oats"));
   }
 
   // Notifications.

@@ -73,6 +73,60 @@ class ProviderError extends Error {
   }
 }
 
+/** What a model wrote, without any thinking it wrote out loud first. */
+const spoken = (text: string) => text.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/<think>[\s\S]*$/, "").trimStart();
+
+/**
+ * One chat request to an OpenAI-style provider, read as it is written. `onText` is given the answer so far each time
+ * more of it arrives. Gives back the finished message in the same shape a plain request would.
+ */
+async function streamProvider(p: { name: string; baseUrl: string; key: string }, body: Record<string, unknown>, onText: (soFar: string) => void, signal?: AbortSignal, wait = 180_000): Promise<any> {
+  const limit = AbortSignal.timeout(wait);
+  let response: Response;
+  try {
+    response = await userFetch(`${p.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${p.key}`, "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({ ...body, stream: true }),
+      signal: signal ? AbortSignal.any([signal, limit]) : limit,
+    });
+  } catch (error) {
+    if ((error as Error).name === "AbortError") throw error;
+    if (error instanceof Error && !(error instanceof TypeError) && error.name !== "TimeoutError") throw new ProviderError(p.name, 0, error.message);
+    throw new ProviderError(p.name, 0, `Could not reach ${p.name} at that address. Check it is running and reachable from the internet.`);
+  }
+  if (!response.ok) throw new ProviderError(p.name, response.status, (await response.text()).replace(/\s+/g, " ").slice(0, 200));
+  // A server that ignores the request to stream answers in one piece, as before.
+  if (!(response.headers.get("content-type") ?? "").includes("event-stream") || !response.body) {
+    try { return (await response.json())?.choices?.[0]?.message; } catch { throw new ProviderError(p.name, 502, `${p.name} replied with something that isn't JSON. Check the server address.`); }
+  }
+  let content = "";
+  const calls: { id: string; type: "function"; function: { name: string; arguments: string } }[] = [];
+  const decoder = new TextDecoder();
+  let pending = "";
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    pending += decoder.decode(chunk, { stream: true });
+    const lines = pending.split("\n");
+    pending = lines.pop() ?? "";
+    for (const line of lines) {
+      const data = line.startsWith("data:") ? line.slice(5).trim() : "";
+      if (!data || data === "[DONE]") continue;
+      let delta: any;
+      try { delta = JSON.parse(data)?.choices?.[0]?.delta; } catch { continue; }
+      if (typeof delta?.content === "string" && delta.content) { content += delta.content; onText(spoken(content)); }
+      for (const part of delta?.tool_calls ?? []) {
+        const call = (calls[part.index ?? 0] ??= { id: "", type: "function", function: { name: "", arguments: "" } });
+        if (part.id) call.id = part.id;
+        if (part.function?.name) call.function.name += part.function.name;
+        const args = part.function?.arguments;
+        if (args) call.function.arguments += typeof args === "string" ? args : JSON.stringify(args);
+      }
+    }
+  }
+  const made = calls.filter(Boolean).map((call, i) => ({ ...call, id: call.id || `call_${i}` }));
+  return { role: "assistant", content: spoken(content) || null, ...(made.length ? { tool_calls: made } : {}) };
+}
+
 /** The connected model cannot take a photo. */
 class NoPictures extends Error {
   constructor(provider: string, model: string) {
@@ -279,7 +333,7 @@ type Photo = z.infer<typeof Picture>;
  * Anything wrong with the message itself is thrown here, at once; the work
  * can then be run in the background.
  */
-export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {}): (signal?: AbortSignal) => Promise<{ reply: string; changed: boolean }> {
+export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {}): (signal?: AbortSignal, say?: (soFar: string) => void) => Promise<{ reply: string; changed: boolean }> {
   const extra = Extra.parse(rawExtra);
   const day = extra.today ?? today();
   const photos: Photo[] = extra.images?.length ? extra.images : extra.image ? [extra.image] : [];
@@ -290,7 +344,7 @@ export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {})
   if (history.at(-1)!.role !== "user") throw new Error("Nothing to answer.");
   if (!own) spend(owner);
 
-  return async (signal) => {
+  return async (signal, say = () => {}) => {
   let changed = false;
   const apply = (edit: (routine: Routine | null) => RoutineInput) => {
     const state = getState(owner);
@@ -412,7 +466,7 @@ export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {})
   const state = getState(owner);
   if (own?.provider === "other") {
     try {
-      const reply = await otherAgent(own, `${own.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, photos, signal);
+      const reply = await otherAgent(own, `${own.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, photos, signal, say);
       // No words back is fine after a change, and a sign of trouble otherwise.
       return { reply: reply || (changed ? "Done." : `${own.name} gave an empty answer. If the model is a thinking variant, use its instruct version.`), changed };
     } catch (error) {
@@ -423,7 +477,7 @@ export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {})
   }
 
   const client = new Anthropic({ apiKey });
-  const message = await client.beta.messages.toolRunner(
+  const runner = client.beta.messages.toolRunner(
     {
       model: MODEL,
       max_tokens: 16000,
@@ -436,13 +490,22 @@ export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {})
         { type: "text", text: RULES, cache_control: { type: "ephemeral" } },
         { type: "text", text: describe(state, day) },
       ],
-      tools: defs.map((d) => betaZodTool({ name: d.name, description: d.description, inputSchema: d.schema, run: d.run })),
+      // Tool inputs stream as they are written; the helper checks each against its schema before running it.
+      tools: defs.map((d) => betaZodTool({ name: d.name, description: d.description, inputSchema: d.schema, run: d.run, eager_input_streaming: true })),
+      // Each turn streams, so the answer can be shown as it is written.
+      stream: true,
       // Photos ride with the latest message, ahead of its words.
       messages: history.map((m, i) => (photos.length && i === history.length - 1 ? { role: m.role, content: [...photos.map((photo) => ({ type: "image" as const, source: { type: "base64" as const, media_type: photo.type, data: photo.data } })), { type: "text" as const, text: m.content }] } : m)),
       max_iterations: 8,
     },
     { signal },
   );
+  for await (const stream of runner) {
+    say("");
+    stream.on("text", (_delta, text) => say(text));
+    await stream.finalMessage();
+  }
+  const message = await runner.done();
 
   const reply = message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim();
   if (message.stop_reason === "refusal") return { reply: reply || `${ASSISTANT} can't help with that one.`, changed };
@@ -451,7 +514,7 @@ export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {})
 }
 
 /** The same conversation and tools on an OpenAI-style provider: ask, run the tools it calls, repeat until it answers in words. */
-async function otherAgent(own: Extract<Own, { provider: "other" }>, system: string, history: { role: "user" | "assistant"; content: string }[], defs: ToolDef[], photos: Photo[], signal?: AbortSignal): Promise<string> {
+async function otherAgent(own: Extract<Own, { provider: "other" }>, system: string, history: { role: "user" | "assistant"; content: string }[], defs: ToolDef[], photos: Photo[], signal?: AbortSignal, say: (soFar: string) => void = () => {}): Promise<string> {
   const pictures = photos.map((photo) => ({ type: "image_url", image_url: { url: `data:${photo.type};base64,${photo.data}` } }));
   const messages: any[] = [{ role: "system", content: system }, ...history.map((m, i) => (photos.length && i === history.length - 1 ? { role: m.role, content: [{ type: "text", text: m.content }, ...pictures] } : m))];
   const tools = defs.map((d) => ({ type: "function", function: { name: d.name, description: d.description, parameters: z.toJSONSchema(d.schema) } }));
@@ -459,10 +522,21 @@ async function otherAgent(own: Extract<Own, { provider: "other" }>, system: stri
   const model = photos.length && own.visionModel ? own.visionModel : own.model;
   const more = photos.length ? { max_tokens: 1500 } : {};
   const wait = photos.length ? SLOW : undefined;
+  // Answers are read as they are written, where the server can do that with tools; one that cannot is asked the plain way.
+  let streams = true;
   for (let turn = 0; turn < 8; turn++) {
     let response: any;
     try {
-      response = await callProvider(own, "/chat/completions", { model, messages, tools, ...more }, signal, wait);
+      say("");
+      if (streams) {
+        try {
+          response = { choices: [{ message: await streamProvider(own, { model, messages, tools, ...more }, say, signal, wait) }] };
+        } catch (error) {
+          if (!(error instanceof ProviderError) || ![400, 404, 405, 422, 501].includes(error.status)) throw error;
+          streams = false;
+        }
+      }
+      if (!streams) response = await callProvider(own, "/chat/completions", { model, messages, tools, ...more }, signal, wait);
     } catch (error) {
       const noTools = turn === 0 && error instanceof ProviderError && [400, 404, 422, 501].includes(error.status);
       // The model that can see may not be able to call tools. Then it only describes the photos, and the usual model logs from its description.
@@ -471,7 +545,7 @@ async function otherAgent(own: Extract<Own, { provider: "other" }>, system: stri
         const described = String(seen?.choices?.[0]?.message?.content ?? "").trim();
         if (!described) throw new ProviderError(own.name, 502, `${model} looked at the photo and returned nothing. If it is a thinking variant of the model, use its instruct version.`);
         const last = history.at(-1)!;
-        return otherAgent(own, system, [...history.slice(0, -1), { role: last.role, content: `${last.content}\n\n(The person sent ${photos.length} photo${photos.length === 1 ? "" : "s"}. You cannot see them; a vision model described them as follows.)\n${described}` }], defs, [], signal);
+        return otherAgent(own, system, [...history.slice(0, -1), { role: last.role, content: `${last.content}\n\n(The person sent ${photos.length} photo${photos.length === 1 ? "" : "s"}. You cannot see them; a vision model described them as follows.)\n${described}` }], defs, [], signal, say);
       }
       // Some models reject tool definitions outright. Fall back to answering questions without changing anything.
       if (noTools && !photos.length) {
@@ -485,7 +559,7 @@ async function otherAgent(own: Extract<Own, { provider: "other" }>, system: stri
     if (!message) throw new ProviderError(own.name, 502, `${own.name} returned no message.`);
     messages.push(message);
     const calls: any[] = message.tool_calls ?? [];
-    if (!calls.length) return String(message.content ?? "").trim();
+    if (!calls.length) return spoken(String(message.content ?? "")).trim();
     for (const call of calls) {
       const def = defs.find((d) => d.name === call?.function?.name);
       let content: string;

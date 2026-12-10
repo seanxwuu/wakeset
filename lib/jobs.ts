@@ -19,9 +19,12 @@ export type Job = {
   error?: string;
   /** A page that was on screen has picked up the result, so no notification is needed. */
   seen?: boolean;
+  /** While running: the answer as far as it has been written. Not stored; it lives only as long as the job runs. */
+  partial?: string;
 };
 type Result = { reply: string; changed: boolean };
-type Work = (signal: AbortSignal) => Promise<Result>;
+/** `say` reports the answer so far, while it is still being written. */
+type Work = (signal: AbortSignal, say: (soFar: string) => void) => Promise<Result>;
 /** Builds a job's work when it is about to start, given the job it waited for, if any. May throw if the request is no good. */
 type Make = (job: Job, previous?: Job) => Work;
 type Waiting = { owner: string; after: string; make: Make; explain: (error: unknown) => string; done?: (job: Job) => void };
@@ -34,7 +37,8 @@ const AT_ONCE = 3;
 const IN_LINE = 8;
 export const STOPPED = "Stopped.";
 
-const g = globalThis as { __wakesetJobs?: Map<string, AbortController>; __wakesetQueue?: Map<string, Waiting> };
+const g = globalThis as { __wakesetJobs?: Map<string, AbortController>; __wakesetQueue?: Map<string, Waiting>; __wakesetSoFar?: Map<string, string> };
+const soFar = (g.__wakesetSoFar ??= new Map());
 const running = (g.__wakesetJobs ??= new Map());
 const waiting = (g.__wakesetQueue ??= new Map());
 const read = (owner: string) => store.read<Job[]>(owner, "jobs", []);
@@ -55,7 +59,7 @@ export function listJobs(owner: string, onScreen = false): Job[] {
     if (onScreen && (job.status === "done" || job.status === "error") && !job.seen) { job.seen = true; dirty = true; }
   }
   if (dirty) write(owner, jobs);
-  return jobs;
+  return jobs.map((job) => (job.status === "running" && soFar.get(job.id) ? { ...job, partial: soFar.get(job.id) } : job));
 }
 
 /** Runs a job's work, records how it ended, then starts whatever was waiting for it. */
@@ -65,12 +69,13 @@ function run(owner: string, job: Job, work: Work, explain: (error: unknown) => s
   void (async () => {
     let fields: Partial<Job>;
     try {
-      fields = { status: "done", ...(await work(control.signal)) };
+      fields = { status: "done", ...(await work(control.signal, (text) => soFar.set(job.id, text))) };
     } catch (error) {
       if (!control.signal.aborted) console.error("job failed", error);
       fields = { status: "error", error: control.signal.aborted ? STOPPED : explain(error) };
     }
     running.delete(job.id);
+    soFar.delete(job.id);
     change(owner, job.id, { ...fields, finishedAt: now() });
     const finished = { ...job, ...fields } as Job;
     next(finished);
