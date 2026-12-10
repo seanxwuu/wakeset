@@ -283,6 +283,15 @@ button.tag { border: 0; cursor: pointer; font-size: 13px; padding: 4px 9px; bord
 .seg button { border: 0; background: transparent; min-height: 32px; font-size: 14px; padding: 0 14px; border-radius: 6px; cursor: pointer; font-weight: 500; color: var(--muted); }
 .seg button.on { background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
 
+/* Background work */
+.side-working { margin: 12px 4px 0; padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); font-size: 14px; }
+.side-working .thinking-line { color: var(--accent-text); gap: 8px; }
+.side-working .rope, .topbar-page.working .rope { width: 46px; height: 17px; }
+.topbar-page.working .thinking-line { color: var(--accent-text); gap: 6px; }
+.notify { margin-top: 8px; }
+.notify .link { font-size: inherit; }
+.notify-error { color: var(--bad); }
+
 /* Photos in the composer */
 .attach { flex: none; width: 36px; height: 36px; margin-bottom: 1px; padding: 0; border-radius: 9px; border: 0; background: var(--sunken); color: var(--muted); display: grid; place-items: center; cursor: pointer; transition: background 0.12s, color 0.12s; }
 .attach svg { width: 17px; height: 17px; display: block; }

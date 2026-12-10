@@ -5,7 +5,7 @@ import { useRef, useState } from "react";
 import { api, useBoard } from "@/components/board";
 import { addPhotos, MOST_PHOTOS, type Photo } from "@/components/photo";
 import { Thinking } from "@/components/Rope";
-import { Formatted } from "@/components/spotter";
+import { Formatted, NotifyPrompt, useSpotter } from "@/components/spotter";
 import { ACTIVITY, calories, complete, eatenOn, grams, KCAL_PER_LB, lightestLb, plan, shiftDate, suggestedTarget, weekOf } from "@/lib/nutrition";
 import { localDate, uid, type Profile } from "@/lib/types";
 
@@ -63,13 +63,16 @@ function AboutYou({ onDone }: { onDone?: () => void }) {
 }
 
 export default function Calorie() {
-  const { state, me, update, flush, reload, toast } = useBoard();
+  const { state, me, update, toast } = useBoard();
+  const { food, logFood, clearFoodNote } = useSpotter();
   const [date, setDate] = useState(localDate());
   const [editing, setEditing] = useState(false);
   const [said, setSaid] = useState("");
   const [photos, setPhotos] = useState<Photo[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<{ text: string; bad?: boolean } | null>(null);
+  const [local, setNote] = useState<{ text: string; bad?: boolean } | null>(null);
+  // Working out the calories happens in the background, so it carries on if this page is left.
+  const busy = Boolean(food.pending);
+  const note = local ?? food.note ?? null;
   const [byHand, setByHand] = useState({ name: "", kcal: "" });
   const [targetDraft, setTargetDraft] = useState<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -89,21 +92,10 @@ export default function Calorie() {
 
   const ask = async () => {
     if (busy || (!said.trim() && !photos.length)) return;
-    setBusy(true);
     setNote(null);
-    try {
-      await flush();
-      const when = date === today ? "today" : `on ${date}`;
-      const content = `Log what I ate ${when}${said.trim() ? `: ${said.trim()}` : photos.length > 1 ? ". It is in the photos." : ". It is in the photo."}`;
-      const { reply, changed } = await api<{ reply: string; changed: boolean }>("POST", "chat", { history: [{ role: "user", content }], today, ...(photos.length ? { images: photos.map(({ type, data }) => ({ type, data })) } : {}) });
-      if (changed) await reload();
-      setNote({ text: reply, bad: !changed });
-      if (changed) { setSaid(""); setPhotos([]); }
-    } catch (e) {
-      setNote({ text: (e as Error).message, bad: true });
-    } finally {
-      setBusy(false);
-    }
+    const when = date === today ? "today" : `on ${date}`;
+    const content = `Log what I ate ${when}${said.trim() ? `: ${said.trim()}` : photos.length > 1 ? ". It is in the photos." : ". It is in the photo."}`;
+    if (await logFood(content, photos)) { setSaid(""); setPhotos([]); }
   };
   const addByHand = () => {
     const kcal = num(byHand.kcal);
@@ -111,6 +103,7 @@ export default function Calorie() {
     update((s) => { s.food.push({ id: uid(), date, name: byHand.name.trim().slice(0, 120), calories: Math.round(kcal), by: "you" }); });
     setByHand({ name: "", kcal: "" });
     setNote(null);
+    clearFoodNote();
   };
   const saveTarget = () => {
     const lb = num(targetDraft ?? "");
@@ -217,6 +210,7 @@ export default function Calorie() {
           </div>
         </form>
         {busy && <p style={{ marginTop: 10 }}><Thinking>{name} is working out the calories…</Thinking></p>}
+        {busy && <NotifyPrompt />}
         {note && <div className={note.bad ? "problem" : "note"} style={{ marginTop: 10 }}><Formatted text={note.text} /></div>}
         {!me.spotter && <p className="quiet small" style={{ marginTop: 8 }}><Link href="/spotter">Connect {name}</Link> and he works out the calories from what you type or photograph. Until then, add food by hand below.</p>}
 

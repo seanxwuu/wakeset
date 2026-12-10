@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { api, useBoard } from "@/components/board";
+import { disablePush, enablePush, pushState, type PushState } from "@/components/push";
 import { Routine, uniqueIds } from "@/lib/types";
 
 type Theme = "system" | "light" | "dark";
@@ -24,6 +25,36 @@ function Appearance() {
       <div className="seg" role="group" aria-label="Theme">
         {(["system", "light", "dark"] as Theme[]).map((t) => <button key={t} className={theme === t ? "on" : ""} aria-pressed={theme === t} onClick={() => choose(t)}>{t[0].toUpperCase() + t.slice(1)}</button>)}
       </div>
+    </div>
+  );
+}
+
+/** Notifications on this phone or computer for when the assistant finishes in the background. */
+function Notifications({ assistant }: { assistant: string }) {
+  const [state, setState] = useState<PushState | "checking">("checking");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { pushState().then(setState).catch(() => setState("unsupported")); }, []);
+  const turn = async (on: boolean) => {
+    setBusy(true);
+    setError("");
+    try { await (on ? enablePush() : disablePush()); } catch (e) { setError((e as Error).message); }
+    setState(await pushState().catch(() => "unsupported" as const));
+    setBusy(false);
+  };
+  return (
+    <div className="card stack">
+      <div className="spread">
+        <div>
+          <h3>Notifications</h3>
+          <p>{assistant} keeps working after you leave the page. Turn this on to be told on this device when he is done.</p>
+          {state === "unsupported" && <p className="quiet small">This browser cannot show notifications from a website. On an iPhone, add WakeSet to your home screen first (Share, then Add to Home Screen) and open it from there.</p>}
+          {state === "blocked" && <p className="quiet small">Notifications are blocked for this site. Allow them in the browser's site settings, then come back.</p>}
+        </div>
+        {(state === "on" || state === "off") && <button className={state === "on" ? "btn" : "btn primary"} disabled={busy} onClick={() => turn(state !== "on")}>{state === "on" ? "Turn off" : "Turn on"}</button>}
+      </div>
+      {state === "on" && <p className="quiet small">On for this device. Each phone or computer is switched on separately.</p>}
+      {error && <p className="problem" role="alert">{error}</p>}
     </div>
   );
 }
@@ -99,6 +130,8 @@ export default function Account() {
         </div>
       )}
       {error && <p className="problem" role="alert" style={{ marginTop: 12 }}>{error}</p>}
+
+      <Notifications assistant={me.assistant} />
 
       <Appearance />
 

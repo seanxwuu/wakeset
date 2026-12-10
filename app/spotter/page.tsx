@@ -6,7 +6,7 @@ import { SpotterChat, SpotterConnection, SpotterHistory, useSpotter } from "@/co
 
 export default function Spotter() {
   const { me } = useBoard();
-  const { turns, newChat, busy } = useSpotter();
+  const { turns, newChat } = useSpotter();
   const [showKey, setShowKey] = useState(false);
   const name = me?.assistant ?? "Spotter";
   const connected = Boolean(me?.spotter);
@@ -19,7 +19,7 @@ export default function Spotter() {
             <p className="sub">Ask for anything Build can do. He writes and changes your week, just from a sentence.</p>
           </div>
           <div className="row" style={{ flex: "none" }}>
-            {turns.length > 0 && <button type="button" className="btn sm" onClick={newChat} disabled={busy}>New chat</button>}
+            {turns.length > 0 && <button type="button" className="btn sm" onClick={newChat}>New chat</button>}
             {me && (
               <button type="button" className={`tag ${connected ? "good" : "warn"}`} aria-expanded={showKey} onClick={() => setShowKey(!showKey)} title="Show or change the connection">
                 {connected ? `${me.key.name} · ${me.key.model}` : "No model connected"}

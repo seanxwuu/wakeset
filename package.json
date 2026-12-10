@@ -15,11 +15,13 @@
     "next": "^16.4.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "web-push": "^4.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
+    "@types/web-push": "^3.6.4",
     "typescript": "^7.0.2"
   }
 }
