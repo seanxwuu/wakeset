@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import * as auth from "@/lib/auth";
-import { chat, connectKey, connection, disconnectKey, setModels, spotterError } from "@/lib/spotter";
+import { chat, connectBrain, connectKey, connection, disconnectBrain, disconnectKey, setModels, spotterError } from "@/lib/spotter";
 import { cancelJob, listJobs, startJob, type Job } from "@/lib/jobs";
 import * as push from "@/lib/push";
 import { Conflict, getState, putState } from "@/lib/state";
@@ -44,7 +44,7 @@ function overLimit(key: string, limit: number, windowMs = 60_000) {
 /** For the browser: whether the assistant can be used, and where its key comes from. */
 function describeSpotter(owner: string) {
   const key = connection(owner);
-  return { spotter: key.source !== null, key, model: key.model };
+  return { spotter: key.source !== null || !!key.brain, key, model: key.model };
 }
 
 // What was said in the conversation each recent job answered, so that a follow-up waiting behind it can be given the
@@ -87,6 +87,12 @@ async function handle(request: Request, path: string[], me: auth.Identity, addre
     case "PUT key/models":
       if (overLimit(`key:${address}`, 30, 10 * 60_000)) throw new Refused("Too many tries. Wait a few minutes.", 429);
       return { body: await setModels(me.id, await body()) };
+    // Sepal, the model that does the thinking: an address, an API key and a model name of its own.
+    case "PUT brain":
+      if (overLimit(`key:${address}`, 30, 10 * 60_000)) throw new Refused("Too many tries. Wait a few minutes.", 429);
+      return { body: await connectBrain(me.id, await body()) };
+    case "DELETE brain":
+      return { body: disconnectBrain(me.id) };
     case "DELETE key":
       return { body: disconnectKey(me.id) };
     case "GET state":

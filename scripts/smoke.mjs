@@ -15,6 +15,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wakeset-smoke-"));
 const GOOD_KEY = "sk-ant-smoke-test-key-0123456789abcdWXYZ";
 const OTHER_TOKEN = "odysseus-token-abcdef123456QRST";
 let sawNoThink = false;
+const models = [];
 let slow = 0;
 let photosSeen = 0;
 let photoModel = "";
@@ -33,6 +34,7 @@ const fake = http.createServer((req, res) => {
       if (bearer(req) !== OTHER_TOKEN) return send(401, { error: "bad token" });
       if (req.url.endsWith("/models")) return send(200, { data: [{ id: "odysseus-1" }] });
       const body = JSON.parse(raw || "{}");
+      if (body.model && !req.waited) models.push(body.model);
       // Slow on request, like a small self-hosted model, so that jobs can be caught mid-flight.
       if (slow && !req.waited) { req.waited = true; return void setTimeout(() => answer(), slow); }
       // "stream:" messages are answered the way a streaming server does: a little at a time, as server-sent events.
@@ -325,6 +327,28 @@ try {
   check("a real push service address is accepted", pushOn.status === 200 && (await phone.call("GET", "push")).body.on === true && (await ben.call("GET", "push")).body.on === false);
   await phone.call("DELETE", "push", { endpoint: "https://fcm.googleapis.com/fcm/send/smoke-test" });
   check("notifications can be turned off again", (await phone.call("GET", "push")).body.on === false);
+  // Sepal: a second connection that does the talking, while the first keeps reading photos.
+  {
+    const sepal = { baseUrl: "http://localhost:3298/other/v1", model: "sepal-1" };
+    check("a wrong key for Sepal is refused", (await phone.call("PUT", "brain", { ...sepal, key: "not-the-token" })).status === 400 && !(await phone.call("GET", "me")).body.key.brain);
+    const joined = await phone.call("PUT", "brain", { ...sepal, key: OTHER_TOKEN });
+    const seen = (await phone.call("GET", "me")).body;
+    check("Sepal connects beside the other connection", joined.status === 200 && seen.key.brain?.name === "Sepal" && seen.key.brain.model === "sepal-1" && seen.key.name === "Odysseus AI" && !JSON.stringify(seen).includes(OTHER_TOKEN));
+    models.length = 0;
+    const said = await ask(phone, { history: [{ role: "user", content: "How is my week?" }] });
+    check("words go to Sepal", said.status === 200 && models.at(-1) === "sepal-1");
+    models.length = 0;
+    await ask(phone, { history: [{ role: "user", content: "Log this" }], today, images: [jpeg] });
+    check("photos still go to the other connection", models.length > 0 && !models.includes("sepal-1"));
+    check("another visitor has no Sepal", !(await ben.call("GET", "me")).body.key.brain);
+    await phone.call("DELETE", "key");
+    check("Sepal alone keeps the assistant on", (await phone.call("GET", "me")).body.spotter === true);
+    models.length = 0;
+    await ask(phone, { history: [{ role: "user", content: "Log this" }], today, images: [jpeg] });
+    check("with nothing else connected, photos go to Sepal", models.includes("sepal-1"));
+    check("disconnecting Sepal removes it", !(await phone.call("DELETE", "brain")).body.brain && (await phone.call("GET", "me")).body.spotter === false);
+    await phone.call("PUT", "key", { provider: "other", name: "Odysseus AI", baseUrl: "http://localhost:3298/other/v1", model: "", key: OTHER_TOKEN });
+  }
   check("disconnecting the other provider removes it", (await phone.call("DELETE", "key")).body.source === null && (await phone.call("GET", "me")).body.spotter === false);
 
   check("erasing needs the password", (await phone.call("DELETE", "me", { password: "nope" })).status === 400);

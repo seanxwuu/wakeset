@@ -485,6 +485,66 @@ export function SpotterHistory() {
   );
 }
 
+/** Connecting Sepal, the model that does the thinking: its address, API key and model name. The key is never shown again. */
+export function SepalConnection() {
+  const { me, reload, toast } = useBoard();
+  const [form, setForm] = useState({ baseUrl: "", key: "", model: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [replacing, setReplacing] = useState(false);
+  if (!me) return null;
+  const brain = me.key.brain;
+  const others = me.key.source !== null;
+  const run = async (work: () => Promise<unknown>, done: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      await work();
+      setForm({ baseUrl: "", key: "", model: "" });
+      setReplacing(false);
+      await reload();
+      toast(done);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="card stack connection">
+      <div className="spread">
+        <div>
+          <h3><span className={`dot ${brain ? "on" : ""}`} />{brain ? "Sepal is the brain" : "Sepal (the brain)"}</h3>
+          {brain
+            ? <p className="quiet">Answering as {me.assistant} from <span className="mono">{brain.address}</span>, model <span className="mono">{brain.model}</span>, key ending <span className="mono">{brain.last4}</span>. {others ? "Messages with photos go to the connection below." : "Photos go to Sepal too; connect a model below to read them instead."}</p>
+            : <p className="quiet">Connect Sepal and it does {me.assistant}&apos;s thinking: answers, routine changes and food logged from words. The connection below is then used only to read photos.</p>}
+        </div>
+        {brain && !replacing && (
+          <div className="row">
+            <button className="btn sm" onClick={() => setReplacing(true)}>Change</button>
+            <button className="btn sm danger" disabled={busy} onClick={() => { if (confirm(others ? "Disconnect Sepal? The connection below takes over." : `Disconnect Sepal? ${me.assistant} stops working until a model is connected.`)) run(() => api("DELETE", "brain"), "Sepal disconnected"); }}>Disconnect</button>
+          </div>
+        )}
+      </div>
+      {(!brain || replacing) && (
+        <form className="stack" onSubmit={(e) => { e.preventDefault(); run(() => api("PUT", "brain", form), "Sepal is connected"); }}>
+          <div className="grid2">
+            <label className="f">Address<input value={form.baseUrl} maxLength={300} placeholder="https://your-sepal.example/v1" spellCheck={false} autoComplete="off" onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} /></label>
+            <label className="f">Model name<input value={form.model} maxLength={120} placeholder="leave empty to use the first listed" spellCheck={false} autoComplete="off" onChange={(e) => setForm({ ...form, model: e.target.value })} /></label>
+          </div>
+          <label className="f">API key<input type="password" autoComplete="off" spellCheck={false} placeholder="Paste the key" value={form.key} onChange={(e) => setForm({ ...form, key: e.target.value })} /></label>
+          <div className="row">
+            <button className="btn primary" disabled={busy || !form.baseUrl.trim() || !form.key.trim()}>{busy ? "Checking…" : "Connect Sepal"}</button>
+            {replacing && <button type="button" className="btn" onClick={() => { setReplacing(false); setError(""); }}>Cancel</button>}
+          </div>
+          <p className="quiet small">The address is where Sepal&apos;s OpenAI-style API answers, usually ending in /v1. The key is checked by asking the model for one word, then stored encrypted and never shown again.</p>
+        </form>
+      )}
+      {error && <p className="problem" role="alert">{error}</p>}
+    </div>
+  );
+}
+
 /** Connecting the assistant: a Claude API key, or the address and token of another provider. What is entered is never shown again. */
 export function SpotterConnection() {
   const { me, reload, toast } = useBoard();
