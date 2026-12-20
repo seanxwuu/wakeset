@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useBoard } from "@/components/board";
-import { SpotterChat, SpotterConnection, SpotterHistory, useSpotter } from "@/components/spotter";
+import { SepalConnection, SpotterChat, SpotterConnection, SpotterHistory, useSpotter } from "@/components/spotter";
 
 export default function Spotter() {
   const { me } = useBoard();
@@ -22,12 +22,12 @@ export default function Spotter() {
             {turns.length > 0 && <button type="button" className="btn sm" onClick={newChat}>New chat</button>}
             {me && (
               <button type="button" className={`tag ${connected ? "good" : "warn"}`} aria-expanded={showKey} onClick={() => setShowKey(!showKey)} title="Show or change the connection">
-                {connected ? `${me.key.name} · ${me.key.model}` : "No model connected"}
+                {me.key.brain ? `${me.key.brain.name} · ${me.key.brain.model}` : connected ? `${me.key.name} · ${me.key.model}` : "No model connected"}
               </button>
             )}
           </div>
         </div>
-        {me && (!connected || showKey) && <SpotterConnection />}
+        {me && (!connected || showKey) && <><SepalConnection /><SpotterConnection /></>}
         {(connected || !me) && <SpotterChat />}
       </div>
       <SpotterHistory />

@@ -25,6 +25,11 @@ const PER_SITE = Number(process.env.WAKESET_AI_DAILY_TOTAL || 2000);
 type SavedKey = { value: string; last4: string; savedAt: string; provider?: "claude" | "other"; name?: string; baseUrl?: string; model?: string; /** A second model on the same server that can read pictures. Messages with photos go to it. */ visionModel?: string; /** Ask the model to skip its thinking step. On unless switched off, including for connections saved before the choice existed. */ noThink?: boolean };
 type Own = { key: string; last4: string } & ({ provider: "claude" } | { provider: "other"; name: string; baseUrl: string; model: string; visionModel?: string; noThink: boolean });
 const KEY_DOC = "ai-key";
+// Sepal: a second connection of its own, the model that does the talking and the changes. With it connected, the
+// connection above is kept for what Sepal is not given: messages with photos.
+const BRAIN_DOC = "brain-key";
+export const BRAIN = "Sepal";
+type Hosted = Extract<Own, { provider: "other" }>;
 // Qwen-style models read this at the top of their instructions as "answer without a thinking step", which makes a
 // self-hosted model much quicker. Models that do not know it see a stray word and carry on.
 const NO_THINK = "/no_think\n";
@@ -32,20 +37,32 @@ const CLAUDE = "Claude (Anthropic)";
 // A small machine that holds one model at a time has to unload one and load the other, which can take minutes.
 const SLOW = 300_000;
 
-function ownKey(owner: string): Own | null {
-  const saved = store.read<SavedKey | null>(owner, KEY_DOC, null);
+function ownKey(owner: string, doc = KEY_DOC): Own | null {
+  const saved = store.read<SavedKey | null>(owner, doc, null);
   const key = saved ? decrypt(saved.value) : undefined;
   if (!saved || !key) return null;
   if (saved.provider === "other" && saved.baseUrl && saved.model) return { key, last4: saved.last4, provider: "other", name: saved.name || "Your model", baseUrl: saved.baseUrl, model: saved.model, ...(saved.visionModel ? { visionModel: saved.visionModel } : {}), noThink: saved.noThink !== false };
   return { key, last4: saved.last4, provider: "claude" };
 }
 
+function brainKey(owner: string): Hosted | null {
+  const brain = ownKey(owner, BRAIN_DOC);
+  return brain?.provider === "other" ? brain : null;
+}
+
+/** What the browser may know about Sepal's connection. Never the key. */
+function brainConnection(owner: string) {
+  const brain = brainKey(owner);
+  return brain ? { brain: { name: brain.name, model: brain.model, address: new URL(brain.baseUrl).host, last4: brain.last4 } } : {};
+}
+
 /** What the browser may know about the connection: whose it is, the provider and model, and the last four characters. Never the key. */
-export function connection(owner: string): { source: "yours" | "site" | null; last4?: string; provider: "claude" | "other"; name: string; model: string; address?: string; noThink?: boolean; visionModel?: string } {
+export function connection(owner: string): { source: "yours" | "site" | null; last4?: string; provider: "claude" | "other"; name: string; model: string; address?: string; noThink?: boolean; visionModel?: string; brain?: { name: string; model: string; address: string; last4: string } } {
   const own = ownKey(owner);
-  if (own?.provider === "other") return { source: "yours", last4: own.last4, provider: "other", name: own.name, model: own.model, address: new URL(own.baseUrl).host, noThink: own.noThink, ...(own.visionModel ? { visionModel: own.visionModel } : {}) };
-  if (own) return { source: "yours", last4: own.last4, provider: "claude", name: CLAUDE, model: MODEL };
-  return { source: process.env.ANTHROPIC_API_KEY ? "site" : null, provider: "claude", name: CLAUDE, model: MODEL };
+  const brain = brainConnection(owner);
+  if (own?.provider === "other") return { source: "yours", last4: own.last4, provider: "other", name: own.name, model: own.model, address: new URL(own.baseUrl).host, noThink: own.noThink, ...(own.visionModel ? { visionModel: own.visionModel } : {}), ...brain };
+  if (own) return { source: "yours", last4: own.last4, provider: "claude", name: CLAUDE, model: MODEL, ...brain };
+  return { source: process.env.ANTHROPIC_API_KEY ? "site" : null, provider: "claude", name: CLAUDE, model: MODEL, ...brain };
 }
 
 /** Checks a Claude key with Anthropic and saves it for this person. */
@@ -171,7 +188,7 @@ const Other = z.object({
 });
 
 /** Checks another provider's address and token by asking its model for one word, then saves the connection. */
-async function connectOther(owner: string, input: unknown) {
+async function connectOther(owner: string, input: unknown, doc = KEY_DOC) {
   const parsed = Other.safeParse(input);
   if (!parsed.success) throw new Error(parsed.error.issues[0].message);
   const { name, key } = parsed.data;
@@ -198,7 +215,7 @@ async function connectOther(owner: string, input: unknown) {
 
   const visionModel = parsed.data.visionModel || undefined;
   if (visionModel && visionModel !== model) await callProvider({ name, baseUrl, key }, "/chat/completions", { model: visionModel, messages: [{ role: "user", content: "Reply with the word ok." }], max_tokens: 16 }, undefined, SLOW).catch((e) => explain(e, visionModel));
-  store.write(owner, KEY_DOC, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString(), provider: "other", name, baseUrl, model, ...(visionModel ? { visionModel } : {}), noThink: parsed.data.noThink !== false } satisfies SavedKey);
+  store.write(owner, doc, { value: encrypt(key), last4: key.slice(-4), savedAt: new Date().toISOString(), provider: "other", name, baseUrl, model, ...(visionModel ? { visionModel } : {}), noThink: parsed.data.noThink !== false } satisfies SavedKey);
   return { ...connection(owner), checked: true };
 }
 
@@ -228,6 +245,16 @@ export async function setModels(owner: string, input: Record<string, unknown>) {
 /** Connects whatever the Spotter page sent: a Claude key, or another provider's address and token. */
 export function connectKey(owner: string, input: Record<string, unknown>) {
   return input.provider === "other" ? connectOther(owner, input) : connectClaude(owner, input.key);
+}
+
+/** Connects Sepal: its address, API key and model name, checked the same way as any hosted model. */
+export function connectBrain(owner: string, input: Record<string, unknown>) {
+  return connectOther(owner, { name: BRAIN, baseUrl: input.baseUrl, model: input.model ?? "", key: input.key, noThink: false }, BRAIN_DOC);
+}
+
+export function disconnectBrain(owner: string) {
+  store.remove(owner, BRAIN_DOC);
+  return connection(owner);
 }
 
 export function disconnectKey(owner: string) {
@@ -339,10 +366,13 @@ export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {})
   const photos: Photo[] = extra.images?.length ? extra.images : extra.image ? [extra.image] : [];
   const own = ownKey(owner);
   const apiKey = own?.key ?? process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error(`${ASSISTANT} is not connected yet. Connect a model on the ${ASSISTANT} page.`);
+  const brain = brainKey(owner);
+  if (!apiKey && !brain) throw new Error(`${ASSISTANT} is not connected yet. Connect a model on the ${ASSISTANT} page.`);
+  // Sepal answers, unless the message has photos and there is another connection to read them.
+  const hosted: Hosted | null = brain && (!photos.length || !apiKey) ? brain : own?.provider === "other" ? own : null;
   const history = History.parse(rawHistory);
   if (history.at(-1)!.role !== "user") throw new Error("Nothing to answer.");
-  if (!own) spend(owner);
+  if (!own && !hosted) spend(owner);
 
   return async (signal, say = () => {}) => {
   let changed = false;
@@ -464,14 +494,14 @@ export function chat(owner: string, rawHistory: unknown, rawExtra: unknown = {})
   ];
 
   const state = getState(owner);
-  if (own?.provider === "other") {
+  if (hosted) {
     try {
-      const reply = await otherAgent(own, `${own.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, photos, signal, say);
+      const reply = await otherAgent(hosted, `${hosted.noThink ? NO_THINK : ""}${RULES}\n\n${describe(state, day)}`, history, defs, photos, signal, say);
       // No words back is fine after a change, and a sign of trouble otherwise.
-      return { reply: reply || (changed ? "Done." : `${own.name} gave an empty answer. If the model is a thinking variant, use its instruct version.`), changed };
+      return { reply: reply || (changed ? "Done." : `${hosted.name} gave an empty answer. If the model is a thinking variant, use its instruct version.`), changed };
     } catch (error) {
       // A text-only model answers a photo with an error of its own. Say what that means instead of passing its wording on.
-      if (photos.length && error instanceof ProviderError && error.status >= 400 && /image|vision|multimodal|mmproj|modalit/i.test(error.message)) throw new NoPictures(own.name, own.visionModel ?? own.model);
+      if (photos.length && error instanceof ProviderError && error.status >= 400 && /image|vision|multimodal|mmproj|modalit/i.test(error.message)) throw new NoPictures(hosted.name, hosted.visionModel ?? hosted.model);
       throw error;
     }
   }
